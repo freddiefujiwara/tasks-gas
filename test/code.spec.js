@@ -34,9 +34,11 @@ function loadApp({
   const Tasks = {
     Tasklists: {
       list: vi.fn(() => ({ items: tasklists })),
+      get: vi.fn(() => tasklists[0]),
     },
     Tasks: {
       list: vi.fn((listId) => ({ items: tasksByList[listId] || tasks })),
+      get: vi.fn((_listId, taskId) => ({ ...tasks[0], id: taskId })),
       insert: vi.fn((resource, listId) => ({
         id: 'task-new',
         status: 'needsAction',
@@ -260,6 +262,38 @@ describe('list', () => {
     const app = loadApp();
     get(app, { t: TOKEN, action: 'list', listId: 'list-9' });
     expect(app.Tasks.Tasks.list).toHaveBeenCalledWith('list-9', { showCompleted: false });
+  });
+});
+
+describe('readable task URLs', () => {
+  it('returns the real default list ID and follows continuations', () => {
+    const app = loadApp();
+    app.Tasks.Tasklists.list.mockReturnValueOnce({ items: [{ id: 'other', title: 'Other' }], nextPageToken: 'lists-2' });
+    app.Tasks.Tasks.list.mockReturnValueOnce({ items: [], nextPageToken: 'tasks-2' });
+    const res = post(app, { token: TOKEN, action: 'list' });
+    expect(res.listId).toBe('list-1');
+    expect(res.lists.map(list => list.id)).toEqual(['other', 'list-1']);
+    expect(res.tasks[0].id).toBe('task-1');
+    expect(app.Tasks.Tasklists.get).toHaveBeenCalledWith('@default');
+    expect(app.Tasks.Tasklists.list).toHaveBeenLastCalledWith({ pageToken: 'lists-2' });
+    expect(app.Tasks.Tasks.list).toHaveBeenLastCalledWith('@default', { showCompleted: false, pageToken: 'tasks-2' });
+  });
+
+  it('requires authorization and matches the requested list and task', () => {
+    const app = loadApp();
+    expect(post(app, { token: 'bad', action: 'get', taskId: 'known' })).toEqual({ ok: false, error: 'unauthorized' });
+    expect(app.Tasks.Tasks.get).not.toHaveBeenCalled();
+    const res = post(app, { token: TOKEN, action: 'get', listId: 'list-9', taskId: 'known' });
+    expect(res.ok).toBe(true);
+    expect(res.task.id).toBe('known');
+    expect(app.Tasks.Tasks.get).toHaveBeenCalledOnce();
+    expect(app.Tasks.Tasks.get).toHaveBeenCalledWith('list-9', 'known');
+  });
+
+  it('does not return a deleted task', () => {
+    const app = loadApp();
+    app.Tasks.Tasks.get.mockReturnValueOnce({ id: 'gone', deleted: true });
+    expect(post(app, { token: TOKEN, action: 'get', taskId: 'gone' })).toEqual({ ok: false, error: 'task not found' });
   });
 });
 
