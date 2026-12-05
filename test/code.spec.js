@@ -255,13 +255,13 @@ describe('list', () => {
         updated: '2026-12-05T00:00:00.000Z',
       },
     ]);
-    expect(app.Tasks.Tasks.list).toHaveBeenCalledWith('@default', { showCompleted: false });
+    expect(app.Tasks.Tasks.list).toHaveBeenCalledWith('@default', { showCompleted: false, showHidden: true });
   });
 
   it('uses the requested listId', () => {
     const app = loadApp();
     get(app, { t: TOKEN, action: 'list', listId: 'list-9' });
-    expect(app.Tasks.Tasks.list).toHaveBeenCalledWith('list-9', { showCompleted: false });
+    expect(app.Tasks.Tasks.list).toHaveBeenCalledWith('list-9', { showCompleted: false, showHidden: true });
   });
 });
 
@@ -276,7 +276,7 @@ describe('readable task URLs', () => {
     expect(res.tasks[0].id).toBe('task-1');
     expect(app.Tasks.Tasklists.get).toHaveBeenCalledWith('@default');
     expect(app.Tasks.Tasklists.list).toHaveBeenLastCalledWith({ pageToken: 'lists-2' });
-    expect(app.Tasks.Tasks.list).toHaveBeenLastCalledWith('@default', { showCompleted: false, pageToken: 'tasks-2' });
+    expect(app.Tasks.Tasks.list).toHaveBeenLastCalledWith('@default', { showCompleted: false, showHidden: true, pageToken: 'tasks-2' });
   });
 
   it('requires authorization and matches the requested list and task', () => {
@@ -294,6 +294,54 @@ describe('readable task URLs', () => {
     const app = loadApp();
     app.Tasks.Tasks.get.mockReturnValueOnce({ id: 'gone', deleted: true });
     expect(post(app, { token: TOKEN, action: 'get', taskId: 'gone' })).toEqual({ ok: false, error: 'task not found' });
+  });
+});
+
+describe('completed and reopen', () => {
+  it('lists only nondeleted completed tasks, including tasks completed in Google clients', () => {
+    const app = loadApp();
+    app.Tasks.Tasks.list.mockReturnValueOnce({
+      items: [
+        { id: 'open', status: 'needsAction' },
+        { id: 'done', title: '済', status: 'completed', hidden: true },
+        { id: 'deleted', status: 'completed', deleted: true },
+      ],
+      nextPageToken: 'next',
+    });
+    const res = post(app, { token: TOKEN, action: 'completed', listId: 'list-9', pageToken: 'current' });
+    expect(res.ok).toBe(true);
+    expect(res.tasks.map(task => task.id)).toEqual(['done']);
+    expect(res.nextPageToken).toBe('next');
+    expect(app.Tasks.Tasks.list).toHaveBeenCalledWith('list-9', {
+      showCompleted: true, showHidden: true, showDeleted: false, maxResults: 100, pageToken: 'current',
+    });
+  });
+
+  it('guards both actions before accessing Google Tasks', () => {
+    const app = loadApp();
+    for (const action of ['completed', 'reopen']) {
+      expect(post(app, { token: 'wrong', action, taskId: 'task-1' })).toEqual({ ok: false, error: 'unauthorized' });
+    }
+    expect(app.Tasks.Tasks.list).not.toHaveBeenCalled();
+    expect(app.Tasks.Tasks.patch).not.toHaveBeenCalled();
+  });
+
+  it('reopens only the selected item and patches only its status', () => {
+    const app = loadApp();
+    expect(post(app, { token: TOKEN, action: 'reopen' })).toEqual({ ok: false, error: 'taskId is required' });
+    const res = post(app, { token: TOKEN, action: 'reopen', listId: 'list-9', taskId: 'done' });
+    expect(res.task.status).toBe('needsAction');
+    expect(res.task.id).toBe('done');
+    expect(app.Tasks.Tasks.patch).toHaveBeenCalledOnce();
+    expect(app.Tasks.Tasks.patch).toHaveBeenCalledWith({ status: 'needsAction' }, 'list-9', 'done');
+  });
+
+  it('does not restore via GET or claim success without a confirmed status', () => {
+    const app = loadApp();
+    expect(get(app, { t: TOKEN, action: 'reopen', taskId: 'done' })).toEqual({ ok: false, error: 'POST is required' });
+    expect(app.Tasks.Tasks.patch).not.toHaveBeenCalled();
+    app.Tasks.Tasks.patch.mockReturnValueOnce({ id: 'done', status: 'completed' });
+    expect(post(app, { token: TOKEN, action: 'reopen', taskId: 'done' })).toEqual({ ok: false, error: 'task not reopened' });
   });
 });
 
