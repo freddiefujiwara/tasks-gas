@@ -229,6 +229,14 @@ function listTasks_(listId) {
   return { ok: true, listId: resolvedListId, lists, tasks };
 }
 
+function createList_(params) {
+  const title = typeof params.title === 'string' ? params.title.trim() : '';
+  if (!title || title.length > 1024) return { ok: false, error: 'invalid list title' };
+  const list = Tasks.Tasklists.insert({ title });
+  if (!list || typeof list.id !== 'string' || !list.id) return { ok: false, error: 'list not created' };
+  return { ok: true, list: { id: list.id, title: list.title || title } };
+}
+
 function listCompletedTasks_(listId, params) {
   const pageToken = typeof params.pageToken === 'string' ? params.pageToken : '';
   // Google clients may hide completed tasks; they still belong in Completed.
@@ -380,6 +388,8 @@ function handleRequest_(params) {
     switch (action) {
       case 'list':
         return jsonOutput_(listTasks_(listId));
+      case 'create_list':
+        return jsonOutput_(createList_(params));
       case 'completed':
         return jsonOutput_(listCompletedTasks_(listId, params));
       case 'reopen':
@@ -404,7 +414,9 @@ function handleRequest_(params) {
 
 export function doGet(e) {
   const p = (e && e.parameter) || {};
-  if (p.action === 'reopen') return jsonOutput_({ ok: false, error: 'POST is required' });
+  if (p.action === 'reopen' || p.action === 'create_list') {
+    return jsonOutput_({ ok: false, error: 'POST is required' });
+  }
   return handleRequest_({
     token: p.t,
     rssToken: p.token,
