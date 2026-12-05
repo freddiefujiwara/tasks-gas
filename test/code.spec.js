@@ -9,8 +9,17 @@ const source = readFileSync(new URL('../src/Code.js', import.meta.url), 'utf8')
 const TOKEN = 'fixture-token';
 const CLIENT_ID = '728154182351-5ribj1diqcp8jpfo3rnqk9rei1aka98t.apps.googleusercontent.com';
 
-function loadApp({ apiToken = TOKEN, properties = {}, tokeninfo } = {}) {
-  const tasklists = [{ id: 'list-1', title: 'My Tasks' }];
+const RSS_TOKEN = 'fixture-rss-token';
+
+function loadApp({
+  apiToken = TOKEN,
+  rssToken,
+  properties = {},
+  tokeninfo,
+  tasklists: tasklistsOption,
+  tasksByList = {},
+} = {}) {
+  const tasklists = tasklistsOption || [{ id: 'list-1', title: 'My Tasks' }];
   const tasks = [
     {
       id: 'task-1',
@@ -26,7 +35,7 @@ function loadApp({ apiToken = TOKEN, properties = {}, tokeninfo } = {}) {
       list: vi.fn(() => ({ items: tasklists })),
     },
     Tasks: {
-      list: vi.fn(() => ({ items: tasks })),
+      list: vi.fn((listId) => ({ items: tasksByList[listId] || tasks })),
       insert: vi.fn((resource, listId) => ({
         id: 'task-new',
         status: 'needsAction',
@@ -44,6 +53,7 @@ function loadApp({ apiToken = TOKEN, properties = {}, tokeninfo } = {}) {
   };
   const store = new Map(Object.entries(properties));
   if (apiToken !== null && apiToken !== undefined) store.set('API_TOKEN', apiToken);
+  if (rssToken !== null && rssToken !== undefined) store.set('RSS_TOKEN', rssToken);
   const scriptProperties = {
     getProperty: (key) => (store.has(key) ? store.get(key) : null),
     setProperty: (key, value) => store.set(key, String(value)),
@@ -72,7 +82,7 @@ function loadApp({ apiToken = TOKEN, properties = {}, tokeninfo } = {}) {
       getUuid: () => `00000000-0000-4000-8000-${String(++uuidSeq).padStart(12, '0')}`,
     },
     ContentService: {
-      MimeType: { JSON: 'JSON' },
+      MimeType: { JSON: 'JSON', XML: 'XML' },
       createTextOutput: (text) => ({
         text,
         setMimeType() {
@@ -87,6 +97,7 @@ function loadApp({ apiToken = TOKEN, properties = {}, tokeninfo } = {}) {
 }
 
 const get = (app, parameter) => app.parse(app.context.doGet({ parameter }));
+const getRaw = (app, parameter) => app.context.doGet({ parameter }).text;
 const post = (app, body) =>
   app.parse(app.context.doPost({ postData: { contents: JSON.stringify(body) } }));
 
@@ -300,6 +311,116 @@ describe('complete', () => {
       ok: false,
       error: 'taskId is required',
     });
+  });
+});
+
+describe('rss', () => {
+  it('rejects when RSS_TOKEN is not set (fail closed)', () => {
+    const app = loadApp();
+    expect(get(app, { action: 'rss', token: RSS_TOKEN })).toEqual({
+      ok: false,
+      error: 'unauthorized',
+    });
+    expect(app.Tasks.Tasklists.list).not.toHaveBeenCalled();
+  });
+
+  it('rejects when the token does not match, including the API_TOKEN', () => {
+    const app = loadApp({ rssToken: RSS_TOKEN });
+    expect(get(app, { action: 'rss', token: 'wrong' })).toEqual({
+      ok: false,
+      error: 'unauthorized',
+    });
+    expect(get(app, { action: 'rss', token: TOKEN })).toEqual({
+      ok: false,
+      error: 'unauthorized',
+    });
+    expect(get(app, { action: 'rss' })).toEqual({
+      ok: false,
+      error: 'unauthorized',
+    });
+    expect(app.Tasks.Tasklists.list).not.toHaveBeenCalled();
+  });
+
+  it('serves an RSS 2.0 feed for the right token', () => {
+    const app = loadApp({ rssToken: RSS_TOKEN });
+    const xml = getRaw(app, { action: 'rss', token: RSS_TOKEN });
+    expect(xml).toContain('<?xml version="1.0" encoding="UTF-8"?>');
+    expect(xml).toContain('<rss version="2.0">');
+    expect(xml).toContain('<title>tasks-gas tasks</title>');
+    expect(xml).toContain('<link>https://freddiefujiwara.com/tasks/</link>');
+    expect(xml).toContain('<title>牛乳を買う</title>');
+    expect(xml).toContain(
+      '<guid isPermaLink="false">task-1@2026-12-05T00:00:00.000Z</guid>',
+    );
+    expect(xml).toContain(
+      '<pubDate>' + new Date('2026-12-05T00:00:00.000Z').toUTCString() + '</pubDate>',
+    );
+    expect(xml).toContain('My Tasks');
+    expect(xml).toContain('期限: 2026-12-10');
+    expect(xml).toContain('メモ');
+    expect(app.Tasks.Tasks.list).toHaveBeenCalledWith('list-1', { showCompleted: false });
+  });
+
+  it('collects open tasks across all lists, newest first', () => {
+    const app = loadApp({
+      rssToken: RSS_TOKEN,
+      tasklists: [
+        { id: 'list-1', title: 'My Tasks' },
+        { id: 'list-2', title: '買い物' },
+      ],
+      tasksByList: {
+        'list-1': [
+          {
+            id: 'task-old',
+            title: '古いタスク',
+            status: 'needsAction',
+            updated: '2026-12-01T00:00:00.000Z',
+          },
+        ],
+        'list-2': [
+          {
+            id: 'task-new',
+            title: '新しいタスク',
+            status: 'needsAction',
+            updated: '2026-12-04T00:00:00.000Z',
+          },
+        ],
+      },
+    });
+    const xml = getRaw(app, { action: 'rss', token: RSS_TOKEN });
+    expect(xml).toContain('<title>古いタスク</title>');
+    expect(xml).toContain('<title>新しいタスク</title>');
+    expect(xml.indexOf('新しいタスク')).toBeLessThan(xml.indexOf('古いタスク'));
+    expect(xml).toContain('task-new@2026-12-04T00:00:00.000Z');
+    expect(xml).toContain('買い物');
+    expect(app.Tasks.Tasks.list).toHaveBeenCalledWith('list-1', { showCompleted: false });
+    expect(app.Tasks.Tasks.list).toHaveBeenCalledWith('list-2', { showCompleted: false });
+  });
+
+  it('escapes XML special characters in titles and notes', () => {
+    const app = loadApp({
+      rssToken: RSS_TOKEN,
+      tasksByList: {
+        'list-1': [
+          {
+            id: 'task-x',
+            title: 'A & B <C> "D"',
+            notes: "it's <here> & there",
+            status: 'needsAction',
+            updated: '2026-12-05T00:00:00.000Z',
+          },
+        ],
+      },
+    });
+    const xml = getRaw(app, { action: 'rss', token: RSS_TOKEN });
+    expect(xml).toContain('<title>A &amp; B &lt;C&gt; &quot;D&quot;</title>');
+    expect(xml).toContain('it&apos;s &lt;here&gt; &amp; there');
+    expect(xml).not.toContain('<title>A & B');
+  });
+
+  it('does not let the RSS token authorize the JSON API', () => {
+    const app = loadApp({ rssToken: RSS_TOKEN });
+    expect(get(app, { t: RSS_TOKEN })).toEqual({ ok: false, error: 'unauthorized' });
   });
 });
 
