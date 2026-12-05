@@ -35,6 +35,7 @@ function loadApp({
     Tasklists: {
       list: vi.fn(() => ({ items: tasklists })),
       get: vi.fn(() => tasklists[0]),
+      insert: vi.fn(({ title }) => ({ id: 'fresh-list', title })),
     },
     Tasks: {
       list: vi.fn((listId) => ({ items: tasksByList[listId] || tasks })),
@@ -342,6 +343,32 @@ describe('completed and reopen', () => {
     expect(app.Tasks.Tasks.patch).not.toHaveBeenCalled();
     app.Tasks.Tasks.patch.mockReturnValueOnce({ id: 'done', status: 'completed' });
     expect(post(app, { token: TOKEN, action: 'reopen', taskId: 'done' })).toEqual({ ok: false, error: 'task not reopened' });
+  });
+});
+
+describe('create_list', () => {
+  it('creates the named list with a trimmed title and returns its ID', () => {
+    const app = loadApp();
+    const res = post(app, { action: 'create_list', token: TOKEN, title: '  記事のネタ / QA  ' });
+    expect(res).toEqual({ ok: true, list: { id: 'fresh-list', title: '記事のネタ / QA' } });
+    expect(app.Tasks.Tasklists.insert).toHaveBeenCalledExactlyOnceWith({ title: '記事のネタ / QA' });
+    expect(app.Tasks.Tasks.insert).not.toHaveBeenCalled();
+  });
+
+  it('rejects invalid names, GET mutation and unauthorized calls before writing', () => {
+    const app = loadApp();
+    for (const title of ['', '　 ', 'a'.repeat(1025), 42]) {
+      expect(post(app, { action: 'create_list', token: TOKEN, title })).toEqual({ ok: false, error: 'invalid list title' });
+    }
+    expect(get(app, { action: 'create_list', t: TOKEN, title: 'GET' })).toEqual({ ok: false, error: 'POST is required' });
+    expect(post(app, { action: 'create_list', token: 'wrong', title: 'private' })).toEqual({ ok: false, error: 'unauthorized' });
+    expect(app.Tasks.Tasklists.insert).not.toHaveBeenCalled();
+  });
+
+  it('does not claim creation without a confirmed list ID', () => {
+    const app = loadApp();
+    app.Tasks.Tasklists.insert.mockReturnValueOnce({});
+    expect(post(app, { action: 'create_list', token: TOKEN, title: 'not confirmed' })).toEqual({ ok: false, error: 'list not created' });
   });
 });
 
