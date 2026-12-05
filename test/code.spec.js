@@ -7,8 +7,9 @@ const source = readFileSync(new URL('../src/Code.js', import.meta.url), 'utf8')
   .replace(/^export\s*\{[^}]*\};?\s*$/gm, '');
 
 const TOKEN = 'fixture-token';
+const CLIENT_ID = '728154182351-5ribj1diqcp8jpfo3rnqk9rei1aka98t.apps.googleusercontent.com';
 
-function loadApp({ apiToken = TOKEN } = {}) {
+function loadApp({ apiToken = TOKEN, properties = {}, tokeninfo } = {}) {
   const tasklists = [{ id: 'list-1', title: 'My Tasks' }];
   const tasks = [
     {
@@ -41,12 +42,34 @@ function loadApp({ apiToken = TOKEN } = {}) {
       })),
     },
   };
+  const store = new Map(Object.entries(properties));
+  if (apiToken !== null && apiToken !== undefined) store.set('API_TOKEN', apiToken);
+  const scriptProperties = {
+    getProperty: (key) => (store.has(key) ? store.get(key) : null),
+    setProperty: (key, value) => store.set(key, String(value)),
+    deleteProperty: (key) => store.delete(key),
+  };
+  let uuidSeq = 0;
   const context = createContext({
     Tasks,
     PropertiesService: {
-      getScriptProperties: () => ({
-        getProperty: (key) => (key === 'API_TOKEN' ? apiToken : null),
+      getScriptProperties: () => scriptProperties,
+    },
+    UrlFetchApp: {
+      fetch: vi.fn((url) => {
+        const handler = tokeninfo || (() => ({
+          code: 200,
+          payload: { aud: CLIENT_ID, email: 'zegenvs@gmail.com' },
+        }));
+        const { code, payload } = handler(url);
+        return {
+          getResponseCode: () => code,
+          getContentText: () => (typeof payload === 'string' ? payload : JSON.stringify(payload)),
+        };
       }),
+    },
+    Utilities: {
+      getUuid: () => `00000000-0000-4000-8000-${String(++uuidSeq).padStart(12, '0')}`,
     },
     ContentService: {
       MimeType: { JSON: 'JSON' },
@@ -60,14 +83,14 @@ function loadApp({ apiToken = TOKEN } = {}) {
   });
   runInContext(source, context);
   const parse = (output) => JSON.parse(output.text);
-  return { context, Tasks, parse };
+  return { context, Tasks, store, parse };
 }
 
 const get = (app, parameter) => app.parse(app.context.doGet({ parameter }));
 const post = (app, body) =>
   app.parse(app.context.doPost({ postData: { contents: JSON.stringify(body) } }));
 
-describe('auth', () => {
+describe('auth (API_TOKEN)', () => {
   it('rejects when API_TOKEN is not set (fail closed)', () => {
     const app = loadApp({ apiToken: null });
     expect(get(app, { t: TOKEN })).toEqual({ ok: false, error: 'unauthorized' });
@@ -81,6 +104,116 @@ describe('auth', () => {
       ok: false,
       error: 'unauthorized',
     });
+  });
+});
+
+describe('auth action (Google Sign-In)', () => {
+  it('issues a session for an allowed email and the session authorizes list', () => {
+    const app = loadApp();
+    const res = post(app, { action: 'auth', idToken: 'id-token-1' });
+    expect(res.ok).toBe(true);
+    expect(typeof res.sessionToken).toBe('string');
+    expect(res.sessionToken.length).toBeGreaterThanOrEqual(32);
+    expect(Date.parse(res.expiresAt)).toBeGreaterThan(Date.now());
+    const stored = JSON.parse(app.store.get('SESSION_' + res.sessionToken));
+    expect(stored.email).toBe('zegenvs@gmail.com');
+    expect(stored.exp).toBeGreaterThan(Date.now());
+    const list = post(app, { token: res.sessionToken, action: 'list' });
+    expect(list.ok).toBe(true);
+    expect(list.tasks).toHaveLength(1);
+  });
+
+  it('accepts the second default allowed email', () => {
+    const app = loadApp({
+      tokeninfo: () => ({
+        code: 200,
+        payload: { aud: CLIENT_ID, email: 'fumikazu.fujiwara@rakuten.com' },
+      }),
+    });
+    expect(post(app, { action: 'auth', idToken: 'x' }).ok).toBe(true);
+  });
+
+  it('rejects an id token issued for another client', () => {
+    const app = loadApp({
+      tokeninfo: () => ({
+        code: 200,
+        payload: { aud: 'other-client', email: 'zegenvs@gmail.com' },
+      }),
+    });
+    expect(post(app, { action: 'auth', idToken: 'x' })).toEqual({
+      ok: false,
+      error: 'unauthorized',
+    });
+  });
+
+  it('rejects an email outside the allowlist', () => {
+    const app = loadApp({
+      tokeninfo: () => ({
+        code: 200,
+        payload: { aud: CLIENT_ID, email: 'someone@example.com' },
+      }),
+    });
+    expect(post(app, { action: 'auth', idToken: 'x' })).toEqual({
+      ok: false,
+      error: 'unauthorized',
+    });
+  });
+
+  it('honors the ALLOWED_EMAILS property over the defaults', () => {
+    const app = loadApp({
+      properties: { ALLOWED_EMAILS: 'only@example.com' },
+      tokeninfo: () => ({
+        code: 200,
+        payload: { aud: CLIENT_ID, email: 'zegenvs@gmail.com' },
+      }),
+    });
+    expect(post(app, { action: 'auth', idToken: 'x' })).toEqual({
+      ok: false,
+      error: 'unauthorized',
+    });
+    const app2 = loadApp({
+      properties: { ALLOWED_EMAILS: 'only@example.com' },
+      tokeninfo: () => ({
+        code: 200,
+        payload: { aud: CLIENT_ID, email: 'only@example.com' },
+      }),
+    });
+    expect(post(app2, { action: 'auth', idToken: 'x' }).ok).toBe(true);
+  });
+
+  it('rejects when tokeninfo does not return 200', () => {
+    const app = loadApp({
+      tokeninfo: () => ({ code: 400, payload: { error: 'invalid_token' } }),
+    });
+    expect(post(app, { action: 'auth', idToken: 'x' })).toEqual({
+      ok: false,
+      error: 'unauthorized',
+    });
+  });
+
+  it('requires an idToken', () => {
+    const app = loadApp();
+    expect(post(app, { action: 'auth' })).toEqual({
+      ok: false,
+      error: 'idToken is required',
+    });
+  });
+
+  it('rejects an expired session token and deletes its key', () => {
+    const expired = 'expired-session-token';
+    const app = loadApp({
+      properties: {
+        ['SESSION_' + expired]: JSON.stringify({
+          email: 'zegenvs@gmail.com',
+          exp: Date.now() - 1000,
+        }),
+      },
+    });
+    expect(post(app, { token: expired, action: 'list' })).toEqual({
+      ok: false,
+      error: 'unauthorized',
+    });
+    expect(app.store.has('SESSION_' + expired)).toBe(false);
   });
 });
 
