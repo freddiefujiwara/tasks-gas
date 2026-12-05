@@ -1,5 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
 import { createContext, runInContext } from 'node:vm';
 
 const source = readFileSync(new URL('../src/Code.js', import.meta.url), 'utf8')
@@ -70,7 +71,7 @@ function loadApp({
       fetch: vi.fn((url) => {
         const handler = tokeninfo || (() => ({
           code: 200,
-          payload: { aud: CLIENT_ID, email: 'zegenvs@gmail.com' },
+          payload: { aud: CLIENT_ID, email: 'zegenvs@gmail.com', sub: 'user-sub-1' },
         }));
         const { code, payload } = handler(url);
         return {
@@ -81,6 +82,13 @@ function loadApp({
     },
     Utilities: {
       getUuid: () => `00000000-0000-4000-8000-${String(++uuidSeq).padStart(12, '0')}`,
+      DigestAlgorithm: { SHA_256: 'SHA_256' },
+      Charset: { UTF_8: 'UTF_8' },
+      // Apps Script returns signed bytes; mirror that shape.
+      computeDigest: (algorithm, value) => {
+        const digest = createHash('sha256').update(String(value), 'utf8').digest();
+        return [...digest].map((byte) => (byte > 127 ? byte - 256 : byte));
+      },
     },
     ContentService: {
       MimeType: { JSON: 'JSON', XML: 'XML' },
@@ -493,6 +501,127 @@ describe('rss', () => {
   it('does not let the RSS token authorize the JSON API', () => {
     const app = loadApp({ rssToken: RSS_TOKEN });
     expect(get(app, { t: RSS_TOKEN })).toEqual({ ok: false, error: 'unauthorized' });
+  });
+});
+
+describe('share links', () => {
+  const sha256Hex = (value) => createHash('sha256').update(value, 'utf8').digest('hex');
+  const signIn = (app) => post(app, { action: 'auth', idToken: 'id-token-1' }).sessionToken;
+  const issue = (app) => {
+    const sessionToken = signIn(app);
+    return post(app, { token: sessionToken, action: 'issue_share_link' });
+  };
+
+  it('issues a 64-hex token for a signed-in session and stores only its hash', () => {
+    const app = loadApp();
+    const res = issue(app);
+    expect(res.ok).toBe(true);
+    expect(res.token).toMatch(/^[0-9a-f]{64}$/);
+    expect(Date.parse(res.expiresAt)).toBeGreaterThan(Date.now());
+    expect(Date.parse(res.expiresAt)).toBeLessThanOrEqual(
+      Date.now() + 30 * 24 * 60 * 60 * 1000 + 1000,
+    );
+    expect(app.store.get('SHARE_TOKEN_HASH')).toBe(sha256Hex(res.token));
+    expect(app.store.get('SHARE_EMAIL')).toBe('zegenvs@gmail.com');
+    expect(app.store.get('SHARE_SUB')).toBe('user-sub-1');
+    expect(Number(app.store.get('SHARE_EXPIRES_AT'))).toBeGreaterThan(Date.now());
+    // The raw token itself is never stored.
+    for (const value of app.store.values()) {
+      expect(String(value)).not.toContain(res.token);
+    }
+  });
+
+  it('requires a session to issue: the API_TOKEN cannot issue', () => {
+    const app = loadApp();
+    expect(post(app, { token: TOKEN, action: 'issue_share_link' })).toEqual({
+      ok: false,
+      error: 'unauthorized',
+    });
+    expect(post(app, { action: 'issue_share_link' })).toEqual({
+      ok: false,
+      error: 'unauthorized',
+    });
+    expect(app.store.has('SHARE_TOKEN_HASH')).toBe(false);
+  });
+
+  it('exchanges a valid share token for a working session', () => {
+    const app = loadApp();
+    const { token } = issue(app);
+    const res = post(app, { action: 'validate_share', share_token: token });
+    expect(res.ok).toBe(true);
+    expect(typeof res.sessionToken).toBe('string');
+    const stored = JSON.parse(app.store.get('SESSION_' + res.sessionToken));
+    expect(stored.email).toBe('zegenvs@gmail.com');
+    const list = post(app, { token: res.sessionToken, action: 'list' });
+    expect(list.ok).toBe(true);
+    expect(list.tasks).toHaveLength(1);
+  });
+
+  it('rejects unknown, malformed or missing share tokens', () => {
+    const app = loadApp();
+    issue(app);
+    expect(post(app, { action: 'validate_share', share_token: 'f'.repeat(64) })).toEqual({
+      ok: false,
+      error: 'unauthorized',
+    });
+    expect(post(app, { action: 'validate_share', share_token: 'not-a-token' })).toEqual({
+      ok: false,
+      error: 'unauthorized',
+    });
+    expect(post(app, { action: 'validate_share' })).toEqual({
+      ok: false,
+      error: 'unauthorized',
+    });
+  });
+
+  it('fails closed when no link was ever issued', () => {
+    const app = loadApp();
+    expect(post(app, { action: 'validate_share', share_token: 'a'.repeat(64) })).toEqual({
+      ok: false,
+      error: 'unauthorized',
+    });
+  });
+
+  it('rejects an expired share link', () => {
+    const app = loadApp();
+    const { token } = issue(app);
+    app.store.set('SHARE_EXPIRES_AT', String(Date.now() - 1000));
+    expect(post(app, { action: 'validate_share', share_token: token })).toEqual({
+      ok: false,
+      error: 'unauthorized',
+    });
+  });
+
+  it('reissuing revokes the previous link', () => {
+    const app = loadApp();
+    const sessionToken = signIn(app);
+    const first = post(app, { token: sessionToken, action: 'issue_share_link' });
+    const second = post(app, { token: sessionToken, action: 'issue_share_link' });
+    expect(second.token).not.toBe(first.token);
+    expect(post(app, { action: 'validate_share', share_token: first.token })).toEqual({
+      ok: false,
+      error: 'unauthorized',
+    });
+    expect(post(app, { action: 'validate_share', share_token: second.token }).ok).toBe(true);
+  });
+
+  it('rejects the link once the issuer leaves the allowlist', () => {
+    const app = loadApp();
+    const { token } = issue(app);
+    app.store.set('ALLOWED_EMAILS', 'only@example.com');
+    expect(post(app, { action: 'validate_share', share_token: token })).toEqual({
+      ok: false,
+      error: 'unauthorized',
+    });
+  });
+
+  it('does not let the share token authorize the JSON API directly', () => {
+    const app = loadApp();
+    const { token } = issue(app);
+    expect(post(app, { token, action: 'list' })).toEqual({
+      ok: false,
+      error: 'unauthorized',
+    });
   });
 });
 
