@@ -85,3 +85,11 @@ npm run build   # src/Code.js の export を除去して dist/Code.gs を生成
 3. スクリプトプロパティに `API_TOKEN` を設定する（必要なら `ALLOWED_EMAILS` も）。RSS を使う場合は `RSS_TOKEN` も設定する。
 4. Web アプリとしてデプロイする（実行: デプロイしたユーザー、アクセス: 全員／匿名可）。コード側の token 照合で守る設計なので、/exec の URL と token はセットで管理する。auth の検証では UrlFetch で tokeninfo を呼ぶため、`appsscript.json` の `script.external_request` スコープが必要。
 5. 以後の更新は CI（Node CI）が main へのマージで本番、他ブランチでステージングへ自動デプロイする。
+
+### Subtasks
+
+Task objects include `parent` (parent task ID, or `null`) and `position` (Google Tasks sibling order). The list response includes `supportsSubtasks: true`.
+
+- Authenticated POST `add`: optionally pass `parent` and/or `previous` (the preceding sibling ID). The backend inserts into that placement in a single Google Tasks operation.
+- Authenticated POST `move`: pass `listId`, `taskId` and the new `parent` (or `null` to promote to the list root), and optionally `previous`. Google Tasks enforces task eligibility and valid sibling placement.
+- Existing readers, standard task creation, and the RSS format are unchanged.

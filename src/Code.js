@@ -204,6 +204,9 @@ function taskView_(task) {
     status: task.status,
     due: task.due || null,
     updated: task.updated || null,
+    parent: task.parent || null,
+    position: task.position || null,
+    ...(task.assignmentInfo ? { assigned: true } : {}),
   };
 }
 
@@ -226,7 +229,7 @@ function listTasks_(listId) {
     showCompleted: false, showHidden: true, ...(pageToken ? { pageToken } : {}),
   })).map(taskView_);
   const resolvedListId = listId === '@default' ? Tasks.Tasklists.get('@default').id : listId;
-  return { ok: true, listId: resolvedListId, lists, tasks };
+  return { ok: true, listId: resolvedListId, lists, tasks, supportsSubtasks: true };
 }
 
 function createList_(params) {
@@ -269,13 +272,52 @@ function getTask_(listId, params) {
   return { ok: true, task: taskView_(task) };
 }
 
+// Google Tasks takes hierarchy as query parameters, not writable Task fields.
+// Insert directly under the parent so a rejected parent cannot leave a new root task.
+function taskPlacement_(params) {
+  const options = {};
+  for (const key of ['parent', 'previous']) {
+    const value = params[key];
+    if (value === undefined || value === null || value === '') continue;
+    if (typeof value !== 'string' || !value.trim() || value !== value.trim()) return null;
+    options[key] = value;
+  }
+  return options;
+}
+
 function addTask_(listId, params) {
   if (!params.title) return { ok: false, error: 'title is required' };
+  const placement = taskPlacement_(params);
+  if (!placement) return { ok: false, error: 'invalid task placement' };
   const resource = { title: params.title };
   if (params.notes) resource.notes = params.notes;
   if (params.due) resource.due = params.due;
-  const created = Tasks.Tasks.insert(resource, listId);
+  const created = Object.keys(placement).length
+    ? Tasks.Tasks.insert(resource, listId, placement)
+    : Tasks.Tasks.insert(resource, listId);
+  if (!created?.id || (placement.parent && created.parent !== placement.parent)) {
+    return { ok: false, error: 'task placement not confirmed' };
+  }
   return { ok: true, task: taskView_(created) };
+}
+
+function moveTask_(listId, params) {
+  if (typeof params.taskId !== 'string' || !params.taskId.trim()) {
+    return { ok: false, error: 'taskId is required' };
+  }
+  // Require an explicit null for promotion; a missing field must not move a task.
+  if (params.parent !== null && (typeof params.parent !== 'string' || !params.parent)) {
+    return { ok: false, error: 'parent must be a task ID or null' };
+  }
+  const placement = taskPlacement_(params);
+  if (!placement || placement.parent === params.taskId || placement.previous === params.taskId) {
+    return { ok: false, error: 'invalid task placement' };
+  }
+  const moved = Tasks.Tasks.move(listId, params.taskId, placement);
+  if (moved?.id !== params.taskId || (moved.parent || '') !== (placement.parent || '')) {
+    return { ok: false, error: 'task placement not confirmed' };
+  }
+  return { ok: true, task: taskView_(moved) };
 }
 
 function deleteTask_(listId, params) {
@@ -398,6 +440,8 @@ function handleRequest_(params) {
         return jsonOutput_(getTask_(listId, params));
       case 'add':
         return jsonOutput_(addTask_(listId, params));
+      case 'move':
+        return jsonOutput_(moveTask_(listId, params));
       case 'delete':
         return jsonOutput_(deleteTask_(listId, params));
       case 'complete':
@@ -414,7 +458,8 @@ function handleRequest_(params) {
 
 export function doGet(e) {
   const p = (e && e.parameter) || {};
-  if (p.action === 'reopen' || p.action === 'create_list') {
+  if (p.action === 'reopen' || p.action === 'create_list' || p.action === 'move'
+      || (p.action === 'add' && (p.parent !== undefined || p.previous !== undefined))) {
     return jsonOutput_({ ok: false, error: 'POST is required' });
   }
   return handleRequest_({
@@ -451,6 +496,8 @@ export function doPost(e) {
     due: body.due,
     taskId: body.taskId,
     pageToken: body.pageToken,
+    parent: body.parent,
+    previous: body.previous,
   });
 }
 
