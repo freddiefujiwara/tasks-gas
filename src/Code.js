@@ -223,10 +223,35 @@ function listTasks_(listId) {
     ? Tasks.Tasklists.list({ pageToken })
     : Tasks.Tasklists.list()).map(({ id, title }) => ({ id, title }));
   const tasks = readPages_((pageToken) => Tasks.Tasks.list(listId, {
-    showCompleted: false, ...(pageToken ? { pageToken } : {}),
+    showCompleted: false, showHidden: true, ...(pageToken ? { pageToken } : {}),
   })).map(taskView_);
   const resolvedListId = listId === '@default' ? Tasks.Tasklists.get('@default').id : listId;
   return { ok: true, listId: resolvedListId, lists, tasks };
+}
+
+function listCompletedTasks_(listId, params) {
+  const pageToken = typeof params.pageToken === 'string' ? params.pageToken : '';
+  // Google clients may hide completed tasks; they still belong in Completed.
+  const page = Tasks.Tasks.list(listId, {
+    showCompleted: true,
+    showHidden: true,
+    showDeleted: false,
+    maxResults: 100,
+    ...(pageToken ? { pageToken } : {}),
+  }) || {};
+  const tasks = (page.items || [])
+    .filter((task) => task.status === 'completed' && !task.deleted)
+    .map(taskView_);
+  return { ok: true, tasks, nextPageToken: page.nextPageToken || '' };
+}
+
+function reopenTask_(listId, params) {
+  if (typeof params.taskId !== 'string' || !params.taskId) return { ok: false, error: 'taskId is required' };
+  const updated = Tasks.Tasks.patch({ status: 'needsAction' }, listId, params.taskId);
+  if (!updated || updated.id !== params.taskId || updated.status !== 'needsAction') {
+    return { ok: false, error: 'task not reopened' };
+  }
+  return { ok: true, task: taskView_(updated) };
 }
 
 function getTask_(listId, params) {
@@ -355,6 +380,10 @@ function handleRequest_(params) {
     switch (action) {
       case 'list':
         return jsonOutput_(listTasks_(listId));
+      case 'completed':
+        return jsonOutput_(listCompletedTasks_(listId, params));
+      case 'reopen':
+        return jsonOutput_(reopenTask_(listId, params));
       case 'get':
         return jsonOutput_(getTask_(listId, params));
       case 'add':
@@ -375,6 +404,7 @@ function handleRequest_(params) {
 
 export function doGet(e) {
   const p = (e && e.parameter) || {};
+  if (p.action === 'reopen') return jsonOutput_({ ok: false, error: 'POST is required' });
   return handleRequest_({
     token: p.t,
     rssToken: p.token,
@@ -384,6 +414,7 @@ export function doGet(e) {
     notes: p.notes,
     due: p.due,
     taskId: p.taskId,
+    pageToken: p.pageToken,
   });
 }
 
@@ -407,6 +438,7 @@ export function doPost(e) {
     notes: body.notes,
     due: body.due,
     taskId: body.taskId,
+    pageToken: body.pageToken,
   });
 }
 
