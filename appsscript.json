@@ -1,0 +1,1 @@
+{"dependencies":{"enabledAdvancedServices":[{"serviceId":"tasks","userSymbol":"Tasks","version":"v1"}]},"exceptionLogging":"STACKDRIVER","oauthScopes":["https://www.googleapis.com/auth/tasks"],"runtimeVersion":"V8","timeZone":"Asia/Tokyo","webapp":{"access":"ANYONE_ANONYMOUS","executeAs":"USER_DEPLOYING"}}
