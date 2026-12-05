@@ -4,9 +4,12 @@ Google Tasks を Web アプリ（/exec）経由で読み書きするための小
 
 ## 認証
 
-- スクリプトプロパティ `API_TOKEN` に任意のトークンを設定する。
-- リクエストごとに token を渡す。GET はクエリ `t`、POST は JSON ボディの `token`。
-- `API_TOKEN` 未設定、または token が一致しない場合は `{ "ok": false, "error": "unauthorized" }` を返す（fail closed）。
+2通りある。どちらの token もリクエストごとに渡す（GET はクエリ `t`、POST は JSON ボディの `token`）。
+
+- GAS 間連携用: スクリプトプロパティ `API_TOKEN` に任意のトークンを設定し、その値を token として渡す。`API_TOKEN` 未設定、または token が一致しない場合はその経路では通らない（fail closed）。
+- フロント用（Google ログイン）: POST `action: "auth"` に Google Sign-In の `idToken` を渡す。ID トークンを tokeninfo で検証し、許可メール（スクリプトプロパティ `ALLOWED_EMAILS`、カンマ区切り。未設定時は既定の2件）の場合のみ、30日有効のセッショントークンを発行して返す。以後のリクエストはセッショントークンを token として渡す。セッションはスクリプトプロパティ `SESSION_<token>` に保存され、期限切れは無効として削除される。
+
+どちらの token でも通らない場合は `{ "ok": false, "error": "unauthorized" }` を返す。
 
 ## API
 
@@ -14,6 +17,7 @@ Google Tasks を Web アプリ（/exec）経由で読み書きするための小
 
 | action |  method | パラメータ | 内容 |
 | --- | --- | --- | --- |
+| `auth` | POST | `idToken`（必須） | Google Sign-In の ID トークンを検証し、セッショントークンと有効期限を返す |
 | `list` | GET / POST | `listId`（省略時は `@default`） | リスト一覧と、対象リストの未完了タスク一覧を返す |
 | `add` | POST | `title`（必須）、`notes`、`due`、`listId` | タスクを作成し、作られたタスクを返す |
 | `delete` | POST | `taskId`（必須）、`listId` | タスクを削除する |
@@ -58,6 +62,6 @@ npm run build   # src/Code.js の export を除去して dist/Code.gs を生成
 
 1. Apps Script プロジェクトを作成し、`appsscript.json` の拡張サービス `Tasks`（Tasks API v1）が有効な状態で `dist/` の内容を clasp で push する。
 2. 初回はエディタで関数を実行し、Tasks API への OAuth 同意を済ませる。
-3. スクリプトプロパティに `API_TOKEN` を設定する。
-4. Web アプリとしてデプロイする（実行: デプロイしたユーザー、アクセス: 全員／匿名可）。コード側の token 照合で守る設計なので、/exec の URL と token はセットで管理する。
+3. スクリプトプロパティに `API_TOKEN` を設定する（必要なら `ALLOWED_EMAILS` も）。
+4. Web アプリとしてデプロイする（実行: デプロイしたユーザー、アクセス: 全員／匿名可）。コード側の token 照合で守る設計なので、/exec の URL と token はセットで管理する。auth の検証では UrlFetch で tokeninfo を呼ぶため、`appsscript.json` の `script.external_request` スコープが必要。
 5. 以後の更新は CI（Node CI）が main へのマージで本番、他ブランチでステージングへ自動デプロイする。
