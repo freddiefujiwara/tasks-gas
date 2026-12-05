@@ -11,6 +11,8 @@ Google Tasks を Web アプリ（/exec）経由で読み書きするための小
 
 どちらの token でも通らない場合は `{ "ok": false, "error": "unauthorized" }` を返す。
 
+RSS 配信は別の token を使う。スクリプトプロパティ `RSS_TOKEN` を設定し、`GET ?action=rss&token=<RSS_TOKEN>` でアクセスする。`RSS_TOKEN` 未設定、または token が一致しない場合はフィードを出さず `{ "ok": false, "error": "unauthorized" }` を返す（fail closed）。`RSS_TOKEN` で JSON API は通らない。
+
 ## API
 
 レスポンスは常に JSON。成功時は `ok: true`、失敗時は `{ ok: false, error: "..." }`。
@@ -22,13 +24,23 @@ Google Tasks を Web アプリ（/exec）経由で読み書きするための小
 | `add` | POST | `title`（必須）、`notes`、`due`、`listId` | タスクを作成し、作られたタスクを返す |
 | `delete` | POST | `taskId`（必須）、`listId` | タスクを削除する |
 | `complete` | POST | `taskId`（必須）、`listId` | タスクを完了にする |
+| `rss` | GET | `token`（必須、`RSS_TOKEN` の値） | 全リストの未完了タスクを RSS 2.0 で返す（下記） |
 
 GET の例:
 
 ```
 GET /exec?t=<API_TOKEN>&action=list
 GET /exec?t=<API_TOKEN>&action=list&listId=<listId>
+GET /exec?action=rss&token=<RSS_TOKEN>
 ```
+
+### RSS
+
+`action=rss` のレスポンスだけは JSON ではなく RSS 2.0（XML）。全タスクリストの未完了タスクをタスクごとに1アイテムとして流す。
+
+- チャンネル: title は `tasks-gas tasks`、link は `https://freddiefujiwara.com/tasks/`
+- アイテム: title はタスクのタイトル、guid は `<taskId>@<updated>`（更新されると別記事として再表示される）、pubDate はタスクの `updated`、description にはリスト名・期限（あれば）・メモを含む
+- 並びは `updated` の新しい順、上限100件
 
 POST の例（ボディは JSON）:
 
@@ -62,6 +74,6 @@ npm run build   # src/Code.js の export を除去して dist/Code.gs を生成
 
 1. Apps Script プロジェクトを作成し、`appsscript.json` の拡張サービス `Tasks`（Tasks API v1）が有効な状態で `dist/` の内容を clasp で push する。
 2. 初回はエディタで関数を実行し、Tasks API への OAuth 同意を済ませる。
-3. スクリプトプロパティに `API_TOKEN` を設定する（必要なら `ALLOWED_EMAILS` も）。
+3. スクリプトプロパティに `API_TOKEN` を設定する（必要なら `ALLOWED_EMAILS` も）。RSS を使う場合は `RSS_TOKEN` も設定する。
 4. Web アプリとしてデプロイする（実行: デプロイしたユーザー、アクセス: 全員／匿名可）。コード側の token 照合で守る設計なので、/exec の URL と token はセットで管理する。auth の検証では UrlFetch で tokeninfo を呼ぶため、`appsscript.json` の `script.external_request` スコープが必要。
 5. 以後の更新は CI（Node CI）が main へのマージで本番、他ブランチでステージングへ自動デプロイする。
