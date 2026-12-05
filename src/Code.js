@@ -207,15 +207,33 @@ function taskView_(task) {
   };
 }
 
+function readPages_(fetchPage) {
+  const items = [];
+  let pageToken;
+  do {
+    const page = fetchPage(pageToken);
+    items.push(...((page && page.items) || []));
+    pageToken = page && page.nextPageToken;
+  } while (pageToken);
+  return items;
+}
+
 function listTasks_(listId) {
-  const listsResult = Tasks.Tasklists.list();
-  const lists = ((listsResult && listsResult.items) || []).map((list) => ({
-    id: list.id,
-    title: list.title,
-  }));
-  const result = Tasks.Tasks.list(listId, { showCompleted: false });
-  const tasks = ((result && result.items) || []).map(taskView_);
-  return { ok: true, lists, tasks };
+  const lists = readPages_((pageToken) => pageToken
+    ? Tasks.Tasklists.list({ pageToken })
+    : Tasks.Tasklists.list()).map(({ id, title }) => ({ id, title }));
+  const tasks = readPages_((pageToken) => Tasks.Tasks.list(listId, {
+    showCompleted: false, ...(pageToken ? { pageToken } : {}),
+  })).map(taskView_);
+  const resolvedListId = listId === '@default' ? Tasks.Tasklists.get('@default').id : listId;
+  return { ok: true, listId: resolvedListId, lists, tasks };
+}
+
+function getTask_(listId, params) {
+  if (typeof params.taskId !== 'string' || !params.taskId) return { ok: false, error: 'taskId is required' };
+  const task = Tasks.Tasks.get(listId, params.taskId);
+  if (!task || task.deleted || task.id !== params.taskId) return { ok: false, error: 'task not found' };
+  return { ok: true, task: taskView_(task) };
 }
 
 function addTask_(listId, params) {
@@ -337,6 +355,8 @@ function handleRequest_(params) {
     switch (action) {
       case 'list':
         return jsonOutput_(listTasks_(listId));
+      case 'get':
+        return jsonOutput_(getTask_(listId, params));
       case 'add':
         return jsonOutput_(addTask_(listId, params));
       case 'delete':
