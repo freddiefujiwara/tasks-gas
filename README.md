@@ -24,6 +24,7 @@ RSS 配信は別の token を使う。スクリプトプロパティ `RSS_TOKEN`
 | `add` | POST | `title`（必須）、`notes`、`due`、`listId` | タスクを作成し、作られたタスクを返す |
 | `delete` | POST | `taskId`（必須）、`listId` | タスクを削除する |
 | `complete` | POST | `taskId`（必須）、`listId` | タスクを完了にする |
+| `update` | GET / POST | `taskId`（必須）、`title`、`notes`、`due`、`listId` | 渡されたフィールドだけを更新する。`due` に空文字を渡すと期限をクリアする |
 | `rss` | GET | `token`（必須、`RSS_TOKEN` の値） | 全リストの未完了タスクを RSS 2.0 で返す（下記） |
 
 GET の例:
@@ -48,6 +49,7 @@ POST の例（ボディは JSON）:
 { "token": "<API_TOKEN>", "action": "add", "title": "牛乳を買う", "notes": "メモ" }
 { "token": "<API_TOKEN>", "action": "delete", "taskId": "<taskId>" }
 { "token": "<API_TOKEN>", "action": "complete", "taskId": "<taskId>" }
+{ "token": "<API_TOKEN>", "action": "update", "taskId": "<taskId>", "title": "新しいタイトル", "due": "" }
 ```
 
 `list` のレスポンス:

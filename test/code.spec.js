@@ -46,8 +46,9 @@ function loadApp({
       patch: vi.fn((resource, listId, taskId) => ({
         id: taskId,
         title: '牛乳を買う',
-        status: resource.status,
+        status: 'needsAction',
         updated: '2026-12-05T02:00:00.000Z',
+        ...resource,
       })),
     },
   };
@@ -311,6 +312,77 @@ describe('complete', () => {
       ok: false,
       error: 'taskId is required',
     });
+  });
+});
+
+describe('update', () => {
+  it('patches only the fields that were sent', () => {
+    const app = loadApp();
+    const res = post(app, {
+      token: TOKEN,
+      action: 'update',
+      taskId: 'task-1',
+      title: '新しいタイトル',
+      notes: '新しいメモ',
+    });
+    expect(res.ok).toBe(true);
+    expect(res.task.title).toBe('新しいタイトル');
+    expect(res.task.notes).toBe('新しいメモ');
+    expect(app.Tasks.Tasks.patch).toHaveBeenCalledWith(
+      { title: '新しいタイトル', notes: '新しいメモ' },
+      '@default',
+      'task-1',
+    );
+  });
+
+  it('sets the due date when one is given', () => {
+    const app = loadApp();
+    const res = post(app, {
+      token: TOKEN,
+      action: 'update',
+      taskId: 'task-1',
+      listId: 'list-9',
+      due: '2026-12-20T00:00:00.000Z',
+    });
+    expect(res.ok).toBe(true);
+    expect(res.task.due).toBe('2026-12-20T00:00:00.000Z');
+    expect(app.Tasks.Tasks.patch).toHaveBeenCalledWith(
+      { due: '2026-12-20T00:00:00.000Z' },
+      'list-9',
+      'task-1',
+    );
+  });
+
+  it('clears the due date when due is an empty string', () => {
+    const app = loadApp();
+    const res = post(app, { token: TOKEN, action: 'update', taskId: 'task-1', due: '' });
+    expect(res.ok).toBe(true);
+    expect(res.task.due).toBeNull();
+    expect(app.Tasks.Tasks.patch).toHaveBeenCalledWith(
+      { due: null },
+      '@default',
+      'task-1',
+    );
+  });
+
+  it('accepts the same parameters over GET', () => {
+    const app = loadApp();
+    const res = get(app, { t: TOKEN, action: 'update', taskId: 'task-1', title: 'GET更新' });
+    expect(res.ok).toBe(true);
+    expect(app.Tasks.Tasks.patch).toHaveBeenCalledWith(
+      { title: 'GET更新' },
+      '@default',
+      'task-1',
+    );
+  });
+
+  it('requires a taskId and does not patch without one', () => {
+    const app = loadApp();
+    expect(post(app, { token: TOKEN, action: 'update', title: 'x' })).toEqual({
+      ok: false,
+      error: 'taskId is required',
+    });
+    expect(app.Tasks.Tasks.patch).not.toHaveBeenCalled();
   });
 });
 

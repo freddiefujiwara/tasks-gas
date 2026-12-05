@@ -154,6 +154,19 @@ function completeTask_(listId, params) {
   return { ok: true, task: taskView_(updated) };
 }
 
+// Patches only the fields the caller actually sent: a field that is
+// absent from params is left untouched. `due` is the exception — an
+// empty string means "clear the due date", expressed as due: null.
+function updateTask_(listId, params) {
+  if (!params.taskId) return { ok: false, error: 'taskId is required' };
+  const resource = {};
+  if (params.title !== undefined) resource.title = params.title;
+  if (params.notes !== undefined) resource.notes = params.notes;
+  if (params.due !== undefined) resource.due = params.due === '' ? null : params.due;
+  const updated = Tasks.Tasks.patch(resource, listId, params.taskId);
+  return { ok: true, task: taskView_(updated) };
+}
+
 // Serves action=rss. The RSS_TOKEN check comes first and fails closed:
 // an unset RSS_TOKEN refuses every request, and a mismatch answers
 // a JSON refusal — never the feed. This path is separate from the
@@ -239,6 +252,8 @@ function handleRequest_(params) {
         return jsonOutput_(deleteTask_(listId, params));
       case 'complete':
         return jsonOutput_(completeTask_(listId, params));
+      case 'update':
+        return jsonOutput_(updateTask_(listId, params));
       default:
         return jsonOutput_({ ok: false, error: 'unknown action: ' + action });
     }
