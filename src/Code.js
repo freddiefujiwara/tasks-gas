@@ -204,6 +204,8 @@ function taskView_(task) {
     status: task.status,
     due: task.due || null,
     updated: task.updated || null,
+    parent: task.parent || null,
+    position: task.position || null,
   };
 }
 
@@ -274,8 +276,24 @@ function addTask_(listId, params) {
   const resource = { title: params.title };
   if (params.notes) resource.notes = params.notes;
   if (params.due) resource.due = params.due;
-  const created = Tasks.Tasks.insert(resource, listId);
+  // With a parent, the new task becomes that task's subtask
+  // (Tasks.Tasks.insert takes parent as an optional argument).
+  const created = params.parent
+    ? Tasks.Tasks.insert(resource, listId, { parent: params.parent })
+    : Tasks.Tasks.insert(resource, listId);
   return { ok: true, task: taskView_(created) };
+}
+
+// Moves a task under a parent (params.parent) or back to the top
+// level (parent omitted/null), optionally after a sibling
+// (params.previous). Tasks.Tasks.move expresses both.
+function moveTask_(listId, params) {
+  if (!params.taskId) return { ok: false, error: 'taskId is required' };
+  const args = {};
+  if (params.parent) args.parent = params.parent;
+  if (params.previous) args.previous = params.previous;
+  const moved = Tasks.Tasks.move(listId, params.taskId, args);
+  return { ok: true, task: taskView_(moved) };
 }
 
 function deleteTask_(listId, params) {
@@ -404,6 +422,8 @@ function handleRequest_(params) {
         return jsonOutput_(completeTask_(listId, params));
       case 'update':
         return jsonOutput_(updateTask_(listId, params));
+      case 'move':
+        return jsonOutput_(moveTask_(listId, params));
       default:
         return jsonOutput_({ ok: false, error: 'unknown action: ' + action });
     }
@@ -426,6 +446,8 @@ export function doGet(e) {
     notes: p.notes,
     due: p.due,
     taskId: p.taskId,
+    parent: p.parent,
+    previous: p.previous,
     pageToken: p.pageToken,
   });
 }
@@ -450,6 +472,8 @@ export function doPost(e) {
     notes: body.notes,
     due: body.due,
     taskId: body.taskId,
+    parent: body.parent,
+    previous: body.previous,
     pageToken: body.pageToken,
   });
 }

@@ -47,6 +47,13 @@ function loadApp({
         ...resource,
       })),
       remove: vi.fn(),
+      move: vi.fn((listId, taskId, args) => ({
+        id: taskId,
+        title: '牛乳を買う',
+        status: 'needsAction',
+        updated: '2026-12-05T03:00:00.000Z',
+        ...(args && args.parent ? { parent: args.parent } : {}),
+      })),
       patch: vi.fn((resource, listId, taskId) => ({
         id: taskId,
         title: '牛乳を買う',
@@ -254,6 +261,8 @@ describe('list', () => {
         status: 'needsAction',
         due: '2026-12-10T00:00:00.000Z',
         updated: '2026-12-05T00:00:00.000Z',
+        parent: null,
+        position: null,
       },
     ]);
     expect(app.Tasks.Tasks.list).toHaveBeenCalledWith('@default', { showCompleted: false, showHidden: true });
@@ -500,6 +509,71 @@ describe('update', () => {
       error: 'taskId is required',
     });
     expect(app.Tasks.Tasks.patch).not.toHaveBeenCalled();
+  });
+});
+
+describe('subtasks', () => {
+  it('exposes parent and position from the Tasks API in list', () => {
+    const app = loadApp({
+      tasksByList: {
+        '@default': [
+          { id: 'task-p', title: '親', status: 'needsAction', position: '00000000000000000000' },
+          { id: 'task-c', title: '子', status: 'needsAction', parent: 'task-p', position: '00000000000000000001' },
+        ],
+      },
+    });
+    const res = get(app, { t: TOKEN });
+    expect(res.tasks[0]).toMatchObject({ id: 'task-p', parent: null, position: '00000000000000000000' });
+    expect(res.tasks[1]).toMatchObject({ id: 'task-c', parent: 'task-p', position: '00000000000000000001' });
+  });
+
+  it('adds a subtask when parent is given to add', () => {
+    const app = loadApp();
+    const res = post(app, { token: TOKEN, action: 'add', title: '子タスク', parent: 'task-1' });
+    expect(res.ok).toBe(true);
+    expect(app.Tasks.Tasks.insert).toHaveBeenCalledWith(
+      { title: '子タスク' },
+      '@default',
+      { parent: 'task-1' },
+    );
+  });
+
+  it('adds a top-level task without the optional argument', () => {
+    const app = loadApp();
+    const res = post(app, { token: TOKEN, action: 'add', title: '通常タスク' });
+    expect(res.ok).toBe(true);
+    expect(app.Tasks.Tasks.insert).toHaveBeenCalledWith({ title: '通常タスク' }, '@default');
+  });
+
+  it('moves a task under a parent with move', () => {
+    const app = loadApp();
+    const res = post(app, { token: TOKEN, action: 'move', taskId: 'task-9', parent: 'task-1' });
+    expect(res.ok).toBe(true);
+    expect(res.task.parent).toBe('task-1');
+    expect(app.Tasks.Tasks.move).toHaveBeenCalledWith('@default', 'task-9', { parent: 'task-1' });
+  });
+
+  it('moves a task back to the top level when parent is omitted', () => {
+    const app = loadApp();
+    const res = post(app, { token: TOKEN, action: 'move', taskId: 'task-9' });
+    expect(res.ok).toBe(true);
+    expect(res.task.parent).toBeNull();
+    expect(app.Tasks.Tasks.move).toHaveBeenCalledWith('@default', 'task-9', {});
+  });
+
+  it('passes previous through to move', () => {
+    const app = loadApp();
+    post(app, { token: TOKEN, action: 'move', taskId: 'task-9', parent: 'task-1', previous: 'task-8' });
+    expect(app.Tasks.Tasks.move).toHaveBeenCalledWith('@default', 'task-9', { parent: 'task-1', previous: 'task-8' });
+  });
+
+  it('requires a taskId for move', () => {
+    const app = loadApp();
+    expect(post(app, { token: TOKEN, action: 'move', parent: 'task-1' })).toEqual({
+      ok: false,
+      error: 'taskId is required',
+    });
+    expect(app.Tasks.Tasks.move).not.toHaveBeenCalled();
   });
 });
 
