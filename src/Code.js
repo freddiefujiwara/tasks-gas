@@ -305,6 +305,10 @@ function moveTask_(listId, params) {
   if (typeof params.taskId !== 'string' || !params.taskId.trim()) {
     return { ok: false, error: 'taskId is required' };
   }
+  // Require an explicit null for promotion; a missing field must not move a task.
+  if (params.parent !== null && (typeof params.parent !== 'string' || !params.parent)) {
+    return { ok: false, error: 'parent must be a task ID or null' };
+  }
   const placement = taskPlacement_(params);
   if (!placement || placement.parent === params.taskId || placement.previous === params.taskId) {
     return { ok: false, error: 'invalid task placement' };

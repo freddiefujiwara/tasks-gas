@@ -808,7 +808,9 @@ describe('subtasks', () => {
     expect(get(app, { t: TOKEN, action: 'add', parent: 'root' }).error).toBe('POST is required');
     expect(post(app, { action: 'move', taskId: 'child' }).error).toBe('unauthorized');
     expect(request(app, { action: 'move', taskId: 'child', parent: 'child' }).error).toBe('invalid task placement');
-    expect(request(app, { action: 'move', taskId: 'child', previous: 'child' }).error).toBe('invalid task placement');
+    expect(request(app, { action: 'move', taskId: 'child', parent: null, previous: 'child' }).error).toBe('invalid task placement');
+    expect(request(app, { action: 'move', taskId: 'child' }).error).toBe('parent must be a task ID or null');
+    expect(request(app, { action: 'move', taskId: 'child', parent: '' }).error).toBe('parent must be a task ID or null');
     expect(request(app, { action: 'add', title: 'Child', parent: [] }).error).toBe('invalid task placement');
     expect(app.Tasks.Tasks.insert).not.toHaveBeenCalled();
     expect(app.Tasks.Tasks.move).not.toHaveBeenCalled();
