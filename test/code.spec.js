@@ -40,11 +40,16 @@ function loadApp({
     Tasks: {
       list: vi.fn((listId) => ({ items: tasksByList[listId] || tasks })),
       get: vi.fn((_listId, taskId) => ({ ...tasks[0], id: taskId })),
-      insert: vi.fn((resource, listId) => ({
+      insert: vi.fn((resource, listId, placement = {}) => ({
         id: 'task-new',
         status: 'needsAction',
         updated: '2026-12-05T01:00:00.000Z',
         ...resource,
+        parent: placement.parent,
+        position: '00003',
+      })),
+      move: vi.fn((_listId, taskId, placement) => ({
+        id: taskId, parent: placement.parent, position: '00004', status: 'needsAction',
       })),
       remove: vi.fn(),
       patch: vi.fn((resource, listId, taskId) => ({
@@ -254,6 +259,8 @@ describe('list', () => {
         status: 'needsAction',
         due: '2026-12-10T00:00:00.000Z',
         updated: '2026-12-05T00:00:00.000Z',
+        parent: null,
+        position: null,
       },
     ]);
     expect(app.Tasks.Tasks.list).toHaveBeenCalledWith('@default', { showCompleted: false, showHidden: true });
@@ -748,5 +755,62 @@ describe('errors', () => {
       throw new Error('boom');
     });
     expect(get(app, { t: TOKEN })).toEqual({ ok: false, error: 'boom' });
+  });
+});
+
+
+describe('subtasks', () => {
+  const request = (app, data) => post(app, { token: TOKEN, listId: 'list-1', ...data });
+  const child = { id: 'child', title: 'Child', parent: 'root', position: '00002', status: 'needsAction' };
+
+  it('preserves hierarchy in active, completed and detail responses', () => {
+    const app = loadApp({ tasksByList: { 'list-1': [child, { ...child, id: 'done', status: 'completed' }] } });
+    expect(request(app, { action: 'list' })).toMatchObject({
+      supportsSubtasks: true, tasks: [child, { id: 'done', parent: 'root', position: '00002' }],
+    });
+    expect(request(app, { action: 'completed' }).tasks).toMatchObject([{ id: 'done', parent: 'root', position: '00002' }]);
+    app.Tasks.Tasks.get.mockReturnValueOnce(child);
+    expect(request(app, { action: 'get', taskId: 'child' }).task).toMatchObject(child);
+  });
+
+  it('inserts under the parent atomically with optional sibling positioning', () => {
+    const app = loadApp();
+    expect(request(app, { action: 'add', title: 'Child', parent: 'root', previous: 'sibling' }))
+      .toMatchObject({ ok: true, task: { parent: 'root', position: '00003' } });
+    expect(app.Tasks.Tasks.insert).toHaveBeenCalledExactlyOnceWith(
+      { title: 'Child' }, 'list-1', { parent: 'root', previous: 'sibling' },
+    );
+    expect(app.Tasks.Tasks.move).not.toHaveBeenCalled();
+  });
+
+  it('does not fall back to a root insert if Google rejects the parent', () => {
+    const app = loadApp();
+    app.Tasks.Tasks.insert.mockImplementationOnce(() => { throw new Error('parent not allowed'); });
+    expect(request(app, { action: 'add', title: 'Child', parent: 'root' }))
+      .toEqual({ ok: false, error: 'parent not allowed' });
+    expect(app.Tasks.Tasks.insert).toHaveBeenCalledTimes(1);
+  });
+
+  it('moves beneath another parent, then promotes to top level', () => {
+    const app = loadApp();
+    expect(request(app, { action: 'move', taskId: 'child', parent: 'other', previous: 'sibling' }))
+      .toMatchObject({ ok: true, task: { id: 'child', parent: 'other', position: '00004' } });
+    expect(request(app, { action: 'move', taskId: 'child', parent: null }))
+      .toMatchObject({ ok: true, task: { id: 'child', parent: null } });
+    expect(app.Tasks.Tasks.move.mock.calls).toEqual([
+      ['list-1', 'child', { parent: 'other', previous: 'sibling' }], ['list-1', 'child', {}],
+    ]);
+  });
+
+  it('requires POST and existing authorization and rejects invalid placement without writing', () => {
+    const app = loadApp();
+    expect(get(app, { t: TOKEN, action: 'move' }).error).toBe('POST is required');
+    expect(get(app, { t: TOKEN, action: 'add', parent: 'root' }).error).toBe('POST is required');
+    expect(post(app, { action: 'move', taskId: 'child' }).error).toBe('unauthorized');
+    expect(request(app, { action: 'move', taskId: 'child', parent: 'child' }).error).toBe('invalid task placement');
+    expect(request(app, { action: 'move', taskId: 'child', previous: 'child' }).error).toBe('invalid task placement');
+    expect(request(app, { action: 'add', title: 'Child', parent: [] }).error).toBe('invalid task placement');
+    expect(app.Tasks.Tasks.insert).not.toHaveBeenCalled();
+    expect(app.Tasks.Tasks.move).not.toHaveBeenCalled();
   });
 });
