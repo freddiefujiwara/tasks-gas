@@ -1,37 +1,43 @@
 # tasks-gas
 
-Google Tasks を Web アプリ（/exec）経由で読み書きするための小さな Google Apps Script プロジェクト。Tasks API（拡張サービス `Tasks`）の薄いラッパーで、他の GAS やクライアントはここを経由してタスクを扱う。
+This small Google Apps Script project reads and writes Google Tasks through a web app at /exec. It wraps the Tasks API (the `Tasks` advanced service). Other Apps Script projects and clients use this app to work with tasks.
 
-## 認証
+## Sign in and API tokens
 
-2通りある。どちらの token もリクエストごとに渡す（GET はクエリ `t`、POST は JSON ボディの `token`）。
+There are two ways to prove who you are. Send the token with each request: use the `t` query parameter for GET, or the `token` field in the JSON body for POST.
 
-- GAS 間連携用: スクリプトプロパティ `API_TOKEN` に任意のトークンを設定し、その値を token として渡す。`API_TOKEN` 未設定、または token が一致しない場合はその経路では通らない（fail closed）。
-- フロント用（Google ログイン）: POST `action: "auth"` に Google Sign-In の `idToken` を渡す。ID トークンを tokeninfo で検証し、許可メール（スクリプトプロパティ `ALLOWED_EMAILS`、カンマ区切り。未設定時は既定の2件）の場合のみ、30日有効のセッショントークンを発行して返す。以後のリクエストはセッショントークンを token として渡す。セッションはスクリプトプロパティ `SESSION_<token>` に保存され、期限切れは無効として削除される。
+- **Between Apps Script projects:** Set `API_TOKEN` in the script properties and send that value as the token. The API rejects the request if this property is missing or the token does not match.
+- **From the web app:** Send a POST with `action: "auth"` and the Google Sign-In `idToken`. The server checks the ID token with tokeninfo. It gives a 30-day session token only to accounts on the allowed email list. Set the comma-separated list in the `ALLOWED_EMAILS` script property. If you do not set it, the app uses its two default addresses. Send the session token with later requests. The server stores sessions in script properties named `SESSION_<token>` and deletes them when they expire.
 
-どちらの token でも通らない場合は `{ "ok": false, "error": "unauthorized" }` を返す。
+If neither token works, the server returns `{ "ok": false, "error": "unauthorized" }`.
 
-共有リンク（マジックリンク）もあり、方式は /gmail の共有リンクと統一している。サインイン中のセッションで `action: "issue_share_link"` を呼ぶと、1か月（セッションと同じ TTL）有効のトークンを発行する。保存するのは SHA-256 ハッシュ（スクリプトプロパティ `SHARE_TOKEN_HASH`）と発行者の `SHARE_EMAIL` / `SHARE_SUB` / `SHARE_EXPIRES_AT` だけで、再発行すると前のリンクは失効する。リンクを開いた側は `action: "validate_share"` に `share_token` を渡し、発行者の通常セッションと交換する（発行者が許可リストから外れている場合は通らない）。共有セッションは発行者本人と同じ権限（読み書き可）で、API_TOKEN では発行できない。tasks のセッションは従来 sub を保持していなかったため、`SHARE_SUB` は保存のみで検証時の必須にはしていない（/gmail との差分）。
+### Share links
 
-RSS 配信は別の token を使う。スクリプトプロパティ `RSS_TOKEN` を設定し、`GET ?action=rss&token=<RSS_TOKEN>` でアクセスする。`RSS_TOKEN` 未設定、または token が一致しない場合はフィードを出さず `{ "ok": false, "error": "unauthorized" }` を返す（fail closed）。`RSS_TOKEN` で JSON API は通らない。
+Share links work the same way as in /gmail. Call `action: "issue_share_link"` with a signed-in session to get a token that lasts for one month, just like the session. The server keeps only the token's SHA-256 hash (`SHARE_TOKEN_HASH`), the creator's `SHARE_EMAIL` and `SHARE_SUB`, and the expiry time (`SHARE_EXPIRES_AT`). Creating a new link turns off the old one.
+
+When someone opens the link, the client passes `share_token` to `action: "validate_share"` to get a normal session as the creator. This fails if the creator is no longer on the allowed list. A shared session gets the creator's full read and write access. You cannot use API_TOKEN to create a share link. Unlike /gmail, this app saves `SHARE_SUB` but does not require it when checking a link, because older tasks sessions did not store the Google `sub` value.
+
+### RSS token
+
+RSS uses a separate token. Set the `RSS_TOKEN` script property and use `GET ?action=rss&token=<RSS_TOKEN>`. If the property is missing or the token does not match, the server returns `{ "ok": false, "error": "unauthorized" }` instead of a feed. You cannot use `RSS_TOKEN` to call the JSON API.
 
 ## API
 
-レスポンスは常に JSON。成功時は `ok: true`、失敗時は `{ ok: false, error: "..." }`。
+The API returns JSON, except for a valid RSS response. On success it returns `ok: true`. On failure it returns `{ ok: false, error: "..." }`.
 
-| action |  method | パラメータ | 内容 |
+| Action | Method | Parameters | What it does |
 | --- | --- | --- | --- |
-| `auth` | POST | `idToken`（必須） | Google Sign-In の ID トークンを検証し、セッショントークンと有効期限を返す |
-| `issue_share_link` | POST | `token`（必須、セッション） | 共有リンク用トークンを発行し、`token` と有効期限を返す。再発行で旧リンクは失効 |
-| `validate_share` | POST | `share_token`（必須） | 共有リンク用トークンを検証し、発行者のセッショントークンと有効期限を返す |
-| `list` | GET / POST | `listId`（省略時は `@default`） | リスト一覧と、対象リストの未完了タスク一覧を返す |
-| `add` | POST | `title`（必須）、`notes`、`due`、`listId` | タスクを作成し、作られたタスクを返す |
-| `delete` | POST | `taskId`（必須）、`listId` | タスクを削除する |
-| `complete` | POST | `taskId`（必須）、`listId` | タスクを完了にする |
-| `update` | GET / POST | `taskId`（必須）、`title`、`notes`、`due`、`listId` | 渡されたフィールドだけを更新する。`due` に空文字を渡すと期限をクリアする |
-| `rss` | GET | `token`（必須、`RSS_TOKEN` の値） | 全リストの未完了タスクを RSS 2.0 で返す（下記） |
+| `auth` | POST | `idToken` (required) | Checks a Google Sign-In ID token and returns a session token and its expiry time. |
+| `issue_share_link` | POST | `token` (required session token) | Creates a share link token and returns the `token` and expiry time. Any old link stops working. |
+| `validate_share` | POST | `share_token` (required) | Checks a share link token and returns a session token for its creator and the expiry time. |
+| `list` | GET / POST | `listId` (default: `@default`) | Returns the task lists and the incomplete tasks in the selected list. |
+| `add` | POST | `title` (required), `notes`, `due`, `listId` | Creates a task and returns it. |
+| `delete` | POST | `taskId` (required), `listId` | Deletes a task. |
+| `complete` | POST | `taskId` (required), `listId` | Marks a task complete. |
+| `update` | GET / POST | `taskId` (required), `title`, `notes`, `due`, `listId` | Updates only the fields you send. To clear the due date, send an empty string for `due`. |
+| `rss` | GET | `token` (required, the `RSS_TOKEN` value) | Returns incomplete tasks from all lists as RSS 2.0. |
 
-GET の例:
+GET examples:
 
 ```
 GET /exec?t=<API_TOKEN>&action=list
@@ -41,13 +47,13 @@ GET /exec?action=rss&token=<RSS_TOKEN>
 
 ### RSS
 
-`action=rss` のレスポンスだけは JSON ではなく RSS 2.0（XML）。全タスクリストの未完了タスクをタスクごとに1アイテムとして流す。
+A valid `action=rss` response is RSS 2.0 (XML), not JSON. It has one item for each incomplete task from all task lists.
 
-- チャンネル: title は `tasks-gas tasks`、link は `https://freddiefujiwara.com/tasks/`
-- アイテム: title はタスクのタイトル、guid は `<taskId>@<updated>`（更新されると別記事として再表示される）、pubDate はタスクの `updated`、description にはリスト名・期限（あれば）・メモを含む
-- 並びは `updated` の新しい順、上限100件
+- Channel: the title is `tasks-gas tasks` and the link is `https://freddiefujiwara.com/tasks/`.
+- Item: the title is the task title. The GUID is `<taskId>@<updated>`, so an updated task shows up as a new item. The publication date (pubDate) is the task's `updated` time. The description includes the list name, the due date (if any), and the notes.
+- The feed shows at most 100 tasks, newest `updated` time first.
 
-POST の例（ボディは JSON）:
+POST examples (JSON body):
 
 ```json
 { "token": "<API_TOKEN>", "action": "add", "title": "牛乳を買う", "notes": "メモ" }
@@ -58,7 +64,7 @@ POST の例（ボディは JSON）:
 { "action": "validate_share", "share_token": "<共有リンク用トークン>" }
 ```
 
-`list` のレスポンス:
+The `list` response:
 
 ```json
 {
@@ -70,21 +76,21 @@ POST の例（ボディは JSON）:
 }
 ```
 
-## 開発
+## Development
 
 ```sh
 npm install
-npm test        # vitest で単体テスト
-npm run build   # src/Code.js の export を除去して dist/Code.gs を生成
+npm test        # Run unit tests with Vitest
+npm run build   # Remove exports from src/Code.js and write dist/Code.gs
 ```
 
-## デプロイ手順（概要）
+## Deploy
 
-1. Apps Script プロジェクトを作成し、`appsscript.json` の拡張サービス `Tasks`（Tasks API v1）が有効な状態で `dist/` の内容を clasp で push する。
-2. 初回はエディタで関数を実行し、Tasks API への OAuth 同意を済ませる。
-3. スクリプトプロパティに `API_TOKEN` を設定する（必要なら `ALLOWED_EMAILS` も）。RSS を使う場合は `RSS_TOKEN` も設定する。
-4. Web アプリとしてデプロイする（実行: デプロイしたユーザー、アクセス: 全員／匿名可）。コード側の token 照合で守る設計なので、/exec の URL と token はセットで管理する。auth の検証では UrlFetch で tokeninfo を呼ぶため、`appsscript.json` の `script.external_request` スコープが必要。
-5. 以後の更新は CI（Node CI）が main へのマージで本番、他ブランチでステージングへ自動デプロイする。
+1. Create an Apps Script project. Make sure `appsscript.json` enables the `Tasks` advanced service (Tasks API v1). Push the contents of `dist/` with clasp.
+2. The first time, run a function in the editor and grant OAuth access to the Tasks API.
+3. Set `API_TOKEN` in the script properties. Set `ALLOWED_EMAILS` if needed. If you use RSS, also set `RSS_TOKEN`.
+4. Deploy it as a web app. Run as the user who deployed it, and allow access to anyone, including anonymous users. The app checks tokens before granting access, so manage the /exec URL and its token together. Auth uses UrlFetch to call tokeninfo, so `appsscript.json` needs the `script.external_request` scope.
+5. After that, Node CI deploys to production on merges to main and to staging on other branches.
 
 ### Subtasks
 
