@@ -134,6 +134,11 @@ function ownerSessionRows(token) {
 }
 
 const parse = (output) => JSON.parse(output.text ?? output.content);
+function setLockService(value) {
+  vi.stubGlobal('LockService', value);
+  if (lastSandbox) lastSandbox.LockService = value;
+}
+
 
 beforeEach(() => {
   pacificDate = '2026-12-22';
@@ -180,16 +185,122 @@ describe('urlFetch meter pending/flush', () => {
     expect(store.get('urlfetch_count_2026-12-22')).toBe('50');
   });
 
-  it('flushes on a fetch at least 10 seconds after the first pending count', async () => {
+  it('flushes 10 seconds after the first pending count only once pending reaches 20', async () => {
     const Code = await load();
     Code.recordUrlFetch_(1);
+    nowMs += 10000;
+    Code.recordUrlFetch_(1);
+    // 10 seconds elapsed but pending (2) is below 20: no flush, and
+    // the pending count is kept for later accumulation, not dropped.
+    expect(calls.set).toBe(0);
+    Code.recordUrlFetch_(17);
+    expect(calls.set).toBe(0);
+    Code.recordUrlFetch_(1);
+    expect(calls.set).toBe(1);
+    expect(store.get('urlfetch_count_2026-12-22')).toBe('20');
+  });
+
+  it('does not flush at 20 pending before 10 seconds have elapsed', async () => {
+    const Code = await load();
+    Code.recordUrlFetch_(19);
     nowMs += 9999;
     Code.recordUrlFetch_(1);
     expect(calls.set).toBe(0);
     nowMs += 1;
     Code.recordUrlFetch_(1);
     expect(calls.set).toBe(1);
+    expect(store.get('urlfetch_count_2026-12-22')).toBe('21');
+  });
+
+  it('drops fewer than 20 pending counts at entry exit and flushes 20', async () => {
+    const Code = await load();
+    Code.recordUrlFetch_(19);
+    Code.flushUrlFetchCountAtExit_();
+    // No property read or write at all for a small execution, and
+    // the dropped count is not deferred to a later flush.
+    expect(calls.get).toBe(0);
+    expect(calls.set).toBe(0);
+    expect(store.has('urlfetch_count_2026-12-22')).toBe(false);
+    Code.flushUrlFetchCount_();
+    expect(calls.set).toBe(0);
+    Code.recordUrlFetch_(20);
+    Code.flushUrlFetchCountAtExit_();
+    expect(store.get('urlfetch_count_2026-12-22')).toBe('20');
+  });
+
+  it('flushes under the script lock and drops the count when the lock is held', async () => {
+    const Code = await load();
+    const tryLock = vi.fn(() => true);
+    const releaseLock = vi.fn();
+    setLockService({ getScriptLock: () => ({ tryLock, releaseLock }) });
+    Code.recordUrlFetch_(3);
+    Code.flushUrlFetchCount_();
+    expect(tryLock).toHaveBeenCalledWith(1000);
+    expect(releaseLock).toHaveBeenCalledTimes(1);
     expect(store.get('urlfetch_count_2026-12-22')).toBe('3');
+
+    const releaseHeld = vi.fn();
+    setLockService({
+      getScriptLock: () => ({ tryLock: () => false, releaseLock: releaseHeld }),
+    });
+    const getBefore = calls.get;
+    const setBefore = calls.set;
+    Code.recordUrlFetch_(2);
+    Code.flushUrlFetchCount_();
+    // Lock unavailable: the count is dropped with no property
+    // read/write and no release of a lock never taken.
+    expect(calls.get).toBe(getBefore);
+    expect(calls.set).toBe(setBefore);
+    expect(releaseHeld).not.toHaveBeenCalled();
+    expect(store.get('urlfetch_count_2026-12-22')).toBe('3');
+    Code.flushUrlFetchCount_();
+    expect(calls.set).toBe(setBefore);
+  });
+
+  it('still flushes when LockService is missing or null', async () => {
+    let Code = await load();
+    setLockService(undefined);
+    Code.recordUrlFetch_(1);
+    Code.flushUrlFetchCount_();
+    expect(store.get('urlfetch_count_2026-12-22')).toBe('1');
+
+    Code = await load();
+    setLockService(null);
+    Code.recordUrlFetch_(1);
+    Code.flushUrlFetchCount_();
+    expect(store.get('urlfetch_count_2026-12-22')).toBe('1');
+  });
+
+  it('swallows lock failures without blocking or double-counting', async () => {
+    const Code = await load();
+    setLockService({
+      getScriptLock: () => { throw new Error('lock down'); },
+    });
+    Code.recordUrlFetch_(1);
+    expect(() => Code.flushUrlFetchCount_()).not.toThrow();
+    expect(calls.set).toBe(0);
+
+    setLockService({
+      getScriptLock: () => ({
+        tryLock: () => { throw new Error('tryLock down'); },
+        releaseLock: vi.fn(),
+      }),
+    });
+    Code.recordUrlFetch_(1);
+    expect(() => Code.flushUrlFetchCount_()).not.toThrow();
+    expect(calls.set).toBe(0);
+
+    // A release failure after the write is swallowed too; the
+    // count that landed stays landed exactly once.
+    setLockService({
+      getScriptLock: () => ({
+        tryLock: () => true,
+        releaseLock: () => { throw new Error('release down'); },
+      }),
+    });
+    Code.recordUrlFetch_(1);
+    expect(() => Code.flushUrlFetchCount_()).not.toThrow();
+    expect(store.get('urlfetch_count_2026-12-22')).toBe('1');
   });
 
   it('flushes before reading stats and prunes day keys older than 14 days', async () => {
@@ -320,37 +431,94 @@ describe('urlFetch meter pending/flush', () => {
 });
 
 describe('urlfetch_stats auth (tasks-gas)', () => {
+  const post = (Code, body) => parse(Code.doPost({
+    postData: { contents: JSON.stringify(body) },
+  }));
+
   it('rejects unauthenticated reads on GET and POST', async () => {
-    const Code = await load({ API_TOKEN: 'api-token', 'urlfetch_count_2026-12-22': '9' });
+    const Code = await load({ API_TOKEN: 'api-token-fixture' });
     expect(parse(Code.doGet({ parameter: { action: 'urlfetch_stats' } })))
       .toEqual({ ok: false, error: 'unauthorized' });
     expect(parse(Code.doGet({ parameter: { action: 'urlfetch_stats', t: 'wrong' } })).ok).toBe(false);
-    expect(parse(Code.doPost({
-      postData: { contents: JSON.stringify({ action: 'urlfetch_stats' }) },
+    expect(post(Code, { action: 'urlfetch_stats' }).ok).toBe(false);
+  });
+
+  it('rejects the API token and a share-derived or legacy session', async () => {
+    const Code = await load({
+      API_TOKEN: 'api-token-fixture',
+      'urlfetch_count_2026-12-22': '9',
+      // A session record without the owner flag: the shape minted
+      // from a share link (and issued before the flag existed).
+      SESSION_sharederived: JSON.stringify({
+        email: 'owner@example.com', exp: nowMs + 60000,
+      }),
+    });
+    expect(parse(Code.doGet({
+      parameter: { action: 'urlfetch_stats', t: 'api-token-fixture' },
+    }))).toEqual({ ok: false, error: 'unauthorized' });
+    expect(post(Code, { action: 'urlfetch_stats', token: 'api-token-fixture' }).ok).toBe(false);
+    expect(post(Code, { action: 'urlfetch_stats', token: 'sharederived' }).ok).toBe(false);
+    expect(parse(Code.doGet({
+      parameter: { action: 'urlfetch_stats', t: 'sharederived' },
     })).ok).toBe(false);
   });
 
-  it('allows the API token and an owner session', async () => {
+  it('allows an owner session on GET and POST', async () => {
     const Code = await load({
-      API_TOKEN: 'api-token',
+      API_TOKEN: 'api-token-fixture',
       'urlfetch_count_2026-12-22': '9',
-      SESSION_fixture: JSON.stringify({ email: 'owner@example.com', exp: nowMs + 60000 }),
+      SESSION_ownerfixture: JSON.stringify({
+        email: 'owner@example.com', exp: nowMs + 60000, owner: true,
+      }),
     });
-    expect(parse(Code.doGet({ parameter: { action: 'urlfetch_stats', t: 'api-token' } })))
-      .toEqual({ ok: true, counts: { '2026-12-22': 9 } });
-    expect(parse(Code.doPost({
-      postData: { contents: JSON.stringify({ action: 'urlfetch_stats', token: 'fixture' }) },
+    expect(parse(Code.doGet({
+      parameter: { action: 'urlfetch_stats', t: 'ownerfixture' },
     }))).toEqual({ ok: true, counts: { '2026-12-22': 9 } });
+    expect(post(Code, { action: 'urlfetch_stats', token: 'ownerfixture' }))
+      .toEqual({ ok: true, counts: { '2026-12-22': 9 } });
   });
 
-  it('flushes pending counts at doGet/doPost exit', async () => {
-    const Code = await load({ API_TOKEN: 'api-token' });
+  it('mints owner sessions from ID tokens and non-owner sessions from share links', async () => {
+    fetchImpl = () => ({
+      getResponseCode: () => 200,
+      getContentText: () => JSON.stringify({
+        aud: '728154182351-5ribj1diqcp8jpfo3rnqk9rei1aka98t.apps.googleusercontent.com',
+        email: 'zegenvs@gmail.com',
+        sub: 'owner-sub',
+      }),
+      getContent: () => [],
+      getBlob: () => ({}),
+    });
+    const shareToken = 'a'.repeat(64);
+    const Code = await load({
+      'urlfetch_count_2026-12-22': '9',
+      SHARE_TOKEN_HASH: sha256Hex(shareToken),
+      SHARE_EXPIRES_AT: String(nowMs + 60000),
+      SHARE_EMAIL: 'zegenvs@gmail.com',
+      SHARE_SUB: 'owner-sub',
+    });
+    const shareSession = post(Code, { action: 'validate_share', share_token: shareToken });
+    expect(shareSession.ok).toBe(true);
+    expect(post(Code, { action: 'urlfetch_stats', token: shareSession.sessionToken }))
+      .toEqual({ ok: false, error: 'unauthorized' });
+
+    const ownerSession = post(Code, { action: 'auth', idToken: 'good' });
+    expect(ownerSession.ok).toBe(true);
+    // The tokeninfo verification fetch is a small pending count and
+    // is dropped at exit, so the stored total is unchanged.
+    expect(post(Code, { action: 'urlfetch_stats', token: ownerSession.sessionToken }))
+      .toEqual({ ok: true, counts: { '2026-12-22': 9 } });
+  });
+
+  it('drops small pending counts at doGet/doPost exit and flushes 20', async () => {
+    const Code = await load({ API_TOKEN: 'api-token-fixture' });
     Code.meteredFetch_('https://example.com/');
     expect(calls.set).toBe(0);
     Code.doGet({ parameter: { action: 'urlfetch_stats' } });
-    expect(store.get('urlfetch_count_2026-12-22')).toBe('1');
-    Code.meteredFetch_('https://example.com/');
-    Code.doPost({ postData: { contents: JSON.stringify({ action: 'urlfetch_stats' }) } });
-    expect(store.get('urlfetch_count_2026-12-22')).toBe('2');
+    expect(calls.set).toBe(0);
+    expect(store.has('urlfetch_count_2026-12-22')).toBe(false);
+    Code.recordUrlFetch_(20);
+    post(Code, { action: 'urlfetch_stats' });
+    expect(store.get('urlfetch_count_2026-12-22')).toBe('20');
   });
 });
