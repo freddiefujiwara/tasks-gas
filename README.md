@@ -17,6 +17,10 @@ Share links work the same way as in /gmail. Call `action: "issue_share_link"` wi
 
 When someone opens the link, the client passes `share_token` to `action: "validate_share"` to get a normal session as the creator. This fails if the creator is no longer on the allowed list. A shared session gets the creator's full read and write access. You cannot use API_TOKEN to create a share link. Unlike /gmail, this app saves `SHARE_SUB` but does not require it when checking a link, because older tasks sessions did not store the Google `sub` value.
 
+### UrlFetch stats token
+
+The UrlFetch daily consumption counts (`action=urlfetch_stats`) can be read with a dedicated stats-only token, so a collector can poll them without a live owner session. Set the `URLFETCH_STATS_TOKEN` script property and send it as `token` (GET `?action=urlfetch_stats&token=<URLFETCH_STATS_TOKEN>`, or the `token` field in a POST body; GET also accepts it as `t`). An owner session works as before. The stats token opens nothing else, the `API_TOKEN` does not open the counts, and while the property is unset the token path fails closed. Set the property per project (staging and production) after deploy; its value is never committed.
+
 ### RSS token
 
 RSS uses a separate token. Set the `RSS_TOKEN` script property and use `GET ?action=rss&token=<RSS_TOKEN>`. If the property is missing or the token does not match, the server returns `{ "ok": false, "error": "unauthorized" }` instead of a feed. You cannot use `RSS_TOKEN` to call the JSON API.
@@ -36,6 +40,7 @@ The API returns JSON, except for a valid RSS response. On success it returns `ok
 | `complete` | POST | `taskId` (required), `listId` | Marks a task complete. |
 | `update` | GET / POST | `taskId` (required), `title`, `notes`, `due`, `listId` | Updates only the fields you send. To clear the due date, send an empty string for `due`. |
 | `rss` | GET | `token` (required, the `RSS_TOKEN` value) | Returns incomplete tasks from all lists as RSS 2.0. |
+| `urlfetch_stats` | GET / POST | `token` (the `URLFETCH_STATS_TOKEN` value, or an owner session token; GET also accepts `t`) | Returns the UrlFetch daily consumption counts as `{ ok, counts }`. The stats token opens nothing else and fails closed while unset. |
 
 GET examples:
 
@@ -43,6 +48,7 @@ GET examples:
 GET /exec?t=<API_TOKEN>&action=list
 GET /exec?t=<API_TOKEN>&action=list&listId=<listId>
 GET /exec?action=rss&token=<RSS_TOKEN>
+GET /exec?action=urlfetch_stats&token=<URLFETCH_STATS_TOKEN>
 ```
 
 ### RSS
@@ -88,7 +94,7 @@ npm run build   # Remove exports from src/Code.js and write dist/Code.gs
 
 1. Create an Apps Script project. Make sure `appsscript.json` enables the `Tasks` advanced service (Tasks API v1). Push the contents of `dist/` with clasp.
 2. The first time, run a function in the editor and grant OAuth access to the Tasks API.
-3. Set `API_TOKEN` in the script properties. Set `ALLOWED_EMAILS` if needed. If you use RSS, also set `RSS_TOKEN`.
+3. Set `API_TOKEN` in the script properties. Set `ALLOWED_EMAILS` if needed. If you use RSS, also set `RSS_TOKEN`. If a collector reads the UrlFetch counts, also set `URLFETCH_STATS_TOKEN`.
 4. Deploy it as a web app. Run as the user who deployed it, and allow access to anyone, including anonymous users. The app checks tokens before granting access, so manage the /exec URL and its token together. Auth uses UrlFetch to call tokeninfo, so `appsscript.json` needs the `script.external_request` scope.
 5. After that, Node CI deploys to production on merges to main and to staging on other branches.
 

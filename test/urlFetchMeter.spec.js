@@ -5,7 +5,8 @@ import { readFileSync } from 'node:fs';
 import { createContext, runInContext } from 'node:vm';
 
 // UrlFetch meter: in-memory pending counts, batched flush to script
-// properties, and owner-only urlfetch_stats reads.
+// properties, and urlfetch_stats reads (owner session or the
+// dedicated URLFETCH_STATS_TOKEN).
 
 let store;
 let calls;
@@ -508,6 +509,47 @@ describe('urlfetch_stats auth (tasks-gas)', () => {
     // is dropped at exit, so the stored total is unchanged.
     expect(post(Code, { action: 'urlfetch_stats', token: ownerSession.sessionToken }))
       .toEqual({ ok: true, counts: { '2026-12-22': 9 } });
+  });
+
+  it('serves urlfetch_stats behind the dedicated URLFETCH_STATS_TOKEN only', async () => {
+    const Code = await load({
+      API_TOKEN: 'api-token-fixture',
+      URLFETCH_STATS_TOKEN: 'dummy-stats-token',
+      'urlfetch_count_2026-12-22': '9',
+    });
+    // GET takes the stats token as token= (collector style) or t=,
+    // POST as the token field.
+    expect(parse(Code.doGet({
+      parameter: { action: 'urlfetch_stats', token: 'dummy-stats-token' },
+    }))).toEqual({ ok: true, counts: { '2026-12-22': 9 } });
+    expect(parse(Code.doGet({
+      parameter: { action: 'urlfetch_stats', t: 'dummy-stats-token' },
+    }))).toEqual({ ok: true, counts: { '2026-12-22': 9 } });
+    expect(post(Code, { action: 'urlfetch_stats', token: 'dummy-stats-token' }))
+      .toEqual({ ok: true, counts: { '2026-12-22': 9 } });
+    // Wrong and non-string tokens are refused.
+    expect(parse(Code.doGet({
+      parameter: { action: 'urlfetch_stats', token: 'wrong-stats-token' },
+    })).ok).toBe(false);
+    expect(post(Code, { action: 'urlfetch_stats', token: 123 }).ok).toBe(false);
+    // The stats token opens nothing else.
+    expect(parse(Code.doGet({
+      parameter: { action: 'list', token: 'dummy-stats-token' },
+    })).ok).toBe(false);
+    expect(post(Code, { action: 'list', token: 'dummy-stats-token' }).ok).toBe(false);
+    // While the property is unset the token path fails closed.
+    const unset = await load({ 'urlfetch_count_2026-12-22': '9' });
+    expect(parse(unset.doGet({
+      parameter: { action: 'urlfetch_stats', token: 'dummy-stats-token' },
+    })).ok).toBe(false);
+    expect(post(unset, { action: 'urlfetch_stats', token: 'dummy-stats-token' }).ok)
+      .toBe(false);
+    // An empty property fails closed too, even for an empty token.
+    const empty = await load({
+      URLFETCH_STATS_TOKEN: '',
+      'urlfetch_count_2026-12-22': '9',
+    });
+    expect(post(empty, { action: 'urlfetch_stats', token: '' }).ok).toBe(false);
   });
 
   it('drops small pending counts at doGet/doPost exit and flushes 20', async () => {
