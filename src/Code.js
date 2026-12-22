@@ -8,6 +8,9 @@
 // - RSS 用: GET action=rss&token=<RSS_TOKEN> で全リストの未完了タスクを
 //   RSS 2.0 で返す。RSS_TOKEN は上記とは別のスクリプトプロパティで、
 //   未設定・不一致ならフィードを出さない（fail closed）。
+// - UrlFetch 集計用: action=urlfetch_stats だけは、専用の
+//   URLFETCH_STATS_TOKEN（スクリプトプロパティ）でも読める。未設定時は
+//   その経路は fail closed で、他のアクションは開けない。
 // - 共有リンク: /gmail と同じ方式。ログイン中のセッションで
 //   action=issue_share_link を呼ぶと、セッションと同じ1か月有効の
 //   マジックリンク用トークンを発行する。保存するのは SHA-256 ハッシュ
@@ -121,6 +124,23 @@ function isAuthorized_(token) {
   const expected = PropertiesService.getScriptProperties().getProperty('API_TOKEN');
   if (Boolean(expected) && typeof token === 'string' && token === expected) return true;
   return sessionEmail_(token) !== null;
+}
+
+// The UrlFetch counts also have a dedicated stats-only token
+// (URLFETCH_STATS_TOKEN script property, same pattern as
+// statusboard-gas / ai-gas): a collector holding only that token
+// can read action=urlfetch_stats without a live owner session,
+// and the token opens nothing else. It fails closed while the
+// property is unset or empty; an owner session (minted from a
+// verified Google ID token) keeps working as before. The
+// GAS-to-GAS API_TOKEN and share-link-derived sessions still do
+// not unlock the counts.
+function isUrlFetchStatsAuthorized_(params) {
+  const expected = PropertiesService.getScriptProperties()
+    .getProperty('URLFETCH_STATS_TOKEN');
+  if (expected && equalSignature_(expected, params.statsToken)) return true;
+  const session = sessionIdentity_(params.token);
+  return Boolean(session && session.owner);
 }
 
 function auth_(params) {
@@ -427,13 +447,12 @@ function handleRequest_(params) {
     if (params.action === 'issue_share_link') {
       return jsonOutput_(issueShare_(params));
     }
-    // UrlFetch counts are owner-only: a session minted from a
-    // verified Google ID token. The GAS-to-GAS API_TOKEN and
-    // share-link-derived sessions do not unlock them, so this is
-    // checked before (and separately from) isAuthorized_.
+    // UrlFetch counts: the dedicated URLFETCH_STATS_TOKEN, or an
+    // owner session minted from a verified Google ID token. This
+    // is checked before (and separately from) isAuthorized_, so
+    // the stats token cannot reach any other action.
     if (params.action === 'urlfetch_stats') {
-      const session = sessionIdentity_(params.token);
-      if (!session || !session.owner) {
+      if (!isUrlFetchStatsAuthorized_(params)) {
         return jsonOutput_({ ok: false, error: 'unauthorized' });
       }
       return jsonOutput_({ ok: true, counts: urlFetchStats_() });
@@ -489,6 +508,7 @@ function doGetInner_(e) {
   return handleRequest_({
     token: p.t,
     rssToken: p.token,
+    statsToken: p.token || p.t,
     action: p.action,
     listId: p.listId,
     title: p.title,
@@ -519,6 +539,7 @@ function doPostInner_(e) {
   return handleRequest_({
     token: body.token,
     rssToken: body.token,
+    statsToken: body.token,
     action: body.action,
     idToken: body.idToken,
     shareToken: body.share_token,
@@ -557,8 +578,9 @@ export { doGet, doPost };
 // executions cannot overwrite each other's increment. Metering
 // failures are swallowed and never block the real request. Reading
 // the counts (action=urlfetch_stats) is wired inside each app's
-// owner authentication; there is no unauthenticated stats response
-// here.
+// owner authentication, or behind the dedicated
+// URLFETCH_STATS_TOKEN where the app has one; there is no
+// unauthenticated stats response here.
 var urlFetchPending_ = 0;
 var urlFetchPendingSince_ = 0;
 var urlFetchPendingDate_ = '';
