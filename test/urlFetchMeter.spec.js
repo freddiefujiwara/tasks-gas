@@ -16,6 +16,38 @@ let fetchImpl;
 let sessionRows;
 let lastSandbox;
 
+// Throwaway RSA key standing in for Google's signing key, so the
+// owner-session test mints a real RS256 ID token (verified locally,
+// no tokeninfo fetch).
+const { publicKey: testPublicKey, privateKey: testPrivateKey } =
+  crypto.generateKeyPairSync('rsa', { modulusLength: 2048 });
+const TEST_JWKS = JSON.stringify({
+  keys: [{
+    ...testPublicKey.export({ format: 'jwk' }),
+    kid: 'test-key-1', alg: 'RS256', use: 'sig',
+  }],
+});
+function makeIdToken() {
+  const now = Math.floor(nowMs / 1000);
+  const encode = (value) => Buffer.from(JSON.stringify(value), 'utf8').toString('base64url');
+  const signingInput = [
+    encode({ alg: 'RS256', typ: 'JWT', kid: 'test-key-1' }),
+    encode({
+      iss: 'https://accounts.google.com',
+      aud: '728154182351-5ribj1diqcp8jpfo3rnqk9rei1aka98t.apps.googleusercontent.com',
+      email: 'zegenvs@gmail.com',
+      email_verified: true,
+      sub: 'owner-sub',
+      iat: now,
+      exp: now + 3600,
+    }),
+  ].join('.');
+  const signature = crypto.sign(
+    'sha256', Buffer.from(signingInput, 'utf8'), testPrivateKey,
+  ).toString('base64url');
+  return signingInput + '.' + signature;
+}
+
 function sha256Hex(text) {
   return crypto.createHash('sha256').update(String(text), 'utf8').digest('hex');
 }
@@ -480,16 +512,6 @@ describe('urlfetch_stats auth (tasks-gas)', () => {
   });
 
   it('mints owner sessions from ID tokens and non-owner sessions from share links', async () => {
-    fetchImpl = () => ({
-      getResponseCode: () => 200,
-      getContentText: () => JSON.stringify({
-        aud: '728154182351-5ribj1diqcp8jpfo3rnqk9rei1aka98t.apps.googleusercontent.com',
-        email: 'zegenvs@gmail.com',
-        sub: 'owner-sub',
-      }),
-      getContent: () => [],
-      getBlob: () => ({}),
-    });
     const shareToken = 'a'.repeat(64);
     const Code = await load({
       'urlfetch_count_2026-12-22': '9',
@@ -497,16 +519,17 @@ describe('urlfetch_stats auth (tasks-gas)', () => {
       SHARE_EXPIRES_AT: String(nowMs + 60000),
       SHARE_EMAIL: 'zegenvs@gmail.com',
       SHARE_SUB: 'owner-sub',
+      GOOGLE_JWKS_JSON: TEST_JWKS,
     });
     const shareSession = post(Code, { action: 'validate_share', share_token: shareToken });
     expect(shareSession.ok).toBe(true);
     expect(post(Code, { action: 'urlfetch_stats', token: shareSession.sessionToken }))
       .toEqual({ ok: false, error: 'unauthorized' });
 
-    const ownerSession = post(Code, { action: 'auth', idToken: 'good' });
+    const ownerSession = post(Code, { action: 'auth', idToken: makeIdToken() });
     expect(ownerSession.ok).toBe(true);
-    // The tokeninfo verification fetch is a small pending count and
-    // is dropped at exit, so the stored total is unchanged.
+    // Local JWT verification spends no UrlFetch, so the stored
+    // total is unchanged.
     expect(post(Code, { action: 'urlfetch_stats', token: ownerSession.sessionToken }))
       .toEqual({ ok: true, counts: { '2026-12-22': 9 } });
   });

@@ -1,6 +1,6 @@
 import { describe, it, expect, vi } from 'vitest';
 import { readFileSync } from 'node:fs';
-import { createHash } from 'node:crypto';
+import { createHash, generateKeyPairSync, sign } from 'node:crypto';
 import { createContext, runInContext } from 'node:vm';
 
 const source = readFileSync(new URL('../src/Code.js', import.meta.url), 'utf8')
@@ -12,11 +12,50 @@ const CLIENT_ID = '728154182351-5ribj1diqcp8jpfo3rnqk9rei1aka98t.apps.googleuser
 
 const RSS_TOKEN = 'fixture-rss-token';
 
+// A throwaway RSA key stands in for Google's signing key: tests
+// mint real RS256 ID tokens and seed the public half as the JWKS
+// script property, exactly like production after a key fetch.
+const { publicKey, privateKey } = generateKeyPairSync('rsa', { modulusLength: 2048 });
+const TEST_KID = 'test-key-1';
+const TEST_JWK = {
+  ...publicKey.export({ format: 'jwk' }),
+  kid: TEST_KID,
+  alg: 'RS256',
+  use: 'sig',
+};
+const TEST_JWKS = JSON.stringify({ keys: [TEST_JWK] });
+
+const base64Url = (value) => Buffer.from(
+  typeof value === 'string' ? value : JSON.stringify(value),
+  'utf8',
+).toString('base64url');
+
+function makeIdToken(claims = {}, header = {}) {
+  const now = Math.floor(Date.now() / 1000);
+  const signingInput = [
+    base64Url({ alg: 'RS256', typ: 'JWT', kid: TEST_KID, ...header }),
+    base64Url({
+      iss: 'https://accounts.google.com',
+      aud: CLIENT_ID,
+      sub: 'user-sub-1',
+      email: 'zegenvs@gmail.com',
+      email_verified: true,
+      iat: now,
+      exp: now + 3600,
+      ...claims,
+    }),
+  ].join('.');
+  const signature = sign('sha256', Buffer.from(signingInput, 'utf8'), privateKey)
+    .toString('base64url');
+  return signingInput + '.' + signature;
+}
+
 function loadApp({
   apiToken = TOKEN,
   rssToken,
   properties = {},
-  tokeninfo,
+  jwks = TEST_JWKS,
+  jwksFetch,
   tasklists: tasklistsOption,
   tasksByList = {},
 } = {}) {
@@ -62,6 +101,9 @@ function loadApp({
     },
   };
   const store = new Map(Object.entries(properties));
+  if (jwks !== null && jwks !== undefined && !store.has('GOOGLE_JWKS_JSON')) {
+    store.set('GOOGLE_JWKS_JSON', jwks);
+  }
   if (apiToken !== null && apiToken !== undefined) store.set('API_TOKEN', apiToken);
   if (rssToken !== null && rssToken !== undefined) store.set('RSS_TOKEN', rssToken);
   const scriptProperties = {
@@ -76,11 +118,13 @@ function loadApp({
       getScriptProperties: () => scriptProperties,
     },
     UrlFetchApp: {
+      // Any UrlFetch in a test is a JWKS refresh; the default
+      // handler refuses, so a sign-in that stays local is proven
+      // by succeeding against it.
       fetch: vi.fn((url) => {
-        const handler = tokeninfo || (() => ({
-          code: 200,
-          payload: { aud: CLIENT_ID, email: 'zegenvs@gmail.com', sub: 'user-sub-1' },
-        }));
+        const handler = jwksFetch || (() => {
+          throw new Error('UrlFetch must not be called');
+        });
         const { code, payload } = handler(url);
         return {
           getResponseCode: () => code,
@@ -136,84 +180,155 @@ describe('auth (API_TOKEN)', () => {
 });
 
 describe('auth action (Google Sign-In)', () => {
-  it('issues a session for an allowed email and the session authorizes list', () => {
+  it('issues a session for an allowed email without any UrlFetch', () => {
     const app = loadApp();
-    const res = post(app, { action: 'auth', idToken: 'id-token-1' });
+    const res = post(app, { action: 'auth', idToken: makeIdToken() });
     expect(res.ok).toBe(true);
     expect(typeof res.sessionToken).toBe('string');
     expect(res.sessionToken.length).toBeGreaterThanOrEqual(32);
     expect(Date.parse(res.expiresAt)).toBeGreaterThan(Date.now());
     const stored = JSON.parse(app.store.get('SESSION_' + res.sessionToken));
     expect(stored.email).toBe('zegenvs@gmail.com');
+    expect(stored.sub).toBe('user-sub-1');
+    expect(stored.owner).toBe(true);
     expect(stored.exp).toBeGreaterThan(Date.now());
+    expect(app.context.UrlFetchApp.fetch).not.toHaveBeenCalled();
     const list = post(app, { token: res.sessionToken, action: 'list' });
     expect(list.ok).toBe(true);
     expect(list.tasks).toHaveLength(1);
   });
 
   it('accepts the second default allowed email', () => {
-    const app = loadApp({
-      tokeninfo: () => ({
-        code: 200,
-        payload: { aud: CLIENT_ID, email: 'fumikazu.fujiwara@rakuten.com' },
-      }),
-    });
-    expect(post(app, { action: 'auth', idToken: 'x' }).ok).toBe(true);
+    const app = loadApp();
+    const idToken = makeIdToken({ email: 'fumikazu.fujiwara@rakuten.com' });
+    expect(post(app, { action: 'auth', idToken }).ok).toBe(true);
   });
 
   it('rejects an id token issued for another client', () => {
-    const app = loadApp({
-      tokeninfo: () => ({
-        code: 200,
-        payload: { aud: 'other-client', email: 'zegenvs@gmail.com' },
-      }),
-    });
-    expect(post(app, { action: 'auth', idToken: 'x' })).toEqual({
+    const app = loadApp();
+    const idToken = makeIdToken({ aud: 'other-client' });
+    expect(post(app, { action: 'auth', idToken })).toEqual({
       ok: false,
       error: 'unauthorized',
     });
   });
 
   it('rejects an email outside the allowlist', () => {
-    const app = loadApp({
-      tokeninfo: () => ({
-        code: 200,
-        payload: { aud: CLIENT_ID, email: 'someone@example.com' },
-      }),
-    });
-    expect(post(app, { action: 'auth', idToken: 'x' })).toEqual({
+    const app = loadApp();
+    const idToken = makeIdToken({ email: 'someone@example.com' });
+    expect(post(app, { action: 'auth', idToken })).toEqual({
       ok: false,
       error: 'unauthorized',
     });
   });
 
   it('honors the ALLOWED_EMAILS property over the defaults', () => {
-    const app = loadApp({
-      properties: { ALLOWED_EMAILS: 'only@example.com' },
-      tokeninfo: () => ({
-        code: 200,
-        payload: { aud: CLIENT_ID, email: 'zegenvs@gmail.com' },
-      }),
-    });
-    expect(post(app, { action: 'auth', idToken: 'x' })).toEqual({
+    const app = loadApp({ properties: { ALLOWED_EMAILS: 'only@example.com' } });
+    expect(post(app, { action: 'auth', idToken: makeIdToken() })).toEqual({
       ok: false,
       error: 'unauthorized',
     });
-    const app2 = loadApp({
-      properties: { ALLOWED_EMAILS: 'only@example.com' },
-      tokeninfo: () => ({
-        code: 200,
-        payload: { aud: CLIENT_ID, email: 'only@example.com' },
-      }),
-    });
-    expect(post(app2, { action: 'auth', idToken: 'x' }).ok).toBe(true);
+    const app2 = loadApp({ properties: { ALLOWED_EMAILS: 'only@example.com' } });
+    const idToken = makeIdToken({ email: 'only@example.com' });
+    expect(post(app2, { action: 'auth', idToken }).ok).toBe(true);
   });
 
-  it('rejects when tokeninfo does not return 200', () => {
-    const app = loadApp({
-      tokeninfo: () => ({ code: 400, payload: { error: 'invalid_token' } }),
+  it('rejects a tampered payload', () => {
+    const app = loadApp();
+    const [header, , signature] = makeIdToken().split('.');
+    const forged = [header, base64Url({
+      iss: 'https://accounts.google.com',
+      aud: CLIENT_ID,
+      email: 'zegenvs@gmail.com',
+      email_verified: true,
+      exp: Math.floor(Date.now() / 1000) + 3600,
+    }), signature].join('.');
+    expect(post(app, { action: 'auth', idToken: forged })).toEqual({
+      ok: false,
+      error: 'unauthorized',
     });
-    expect(post(app, { action: 'auth', idToken: 'x' })).toEqual({
+  });
+
+  it('rejects a token signed by another key', () => {
+    const app = loadApp();
+    const other = generateKeyPairSync('rsa', { modulusLength: 2048 });
+    const [header, payload] = makeIdToken().split('.');
+    const signature = sign(
+      'sha256',
+      Buffer.from(header + '.' + payload, 'utf8'),
+      other.privateKey,
+    ).toString('base64url');
+    const idToken = [header, payload, signature].join('.');
+    expect(post(app, { action: 'auth', idToken })).toEqual({
+      ok: false,
+      error: 'unauthorized',
+    });
+  });
+
+  it('rejects expired, wrong-issuer and unverified-email tokens', () => {
+    const app = loadApp();
+    const now = Math.floor(Date.now() / 1000);
+    for (const claims of [
+      { exp: now - 3600 },
+      { iss: 'https://example.com' },
+      { email_verified: false },
+    ]) {
+      expect(post(app, { action: 'auth', idToken: makeIdToken(claims) })).toEqual({
+        ok: false,
+        error: 'unauthorized',
+      });
+    }
+  });
+
+  it('rejects non-RS256 and malformed tokens', () => {
+    const app = loadApp();
+    for (const idToken of [
+      makeIdToken({}, { alg: 'none' }),
+      makeIdToken({}, { alg: 'HS256' }),
+      'not-a-jwt',
+      'a.b',
+      'a.b.c.d',
+    ]) {
+      expect(post(app, { action: 'auth', idToken })).toEqual({
+        ok: false,
+        error: 'unauthorized',
+      });
+    }
+    expect(app.context.UrlFetchApp.fetch).not.toHaveBeenCalled();
+  });
+
+  it('fetches and caches the JWKS once for an unknown kid', () => {
+    const app = loadApp({
+      jwks: JSON.stringify({ keys: [] }),
+      jwksFetch: (url) => {
+        expect(url).toBe('https://www.googleapis.com/oauth2/v3/certs');
+        return { code: 200, payload: TEST_JWKS };
+      },
+    });
+    expect(post(app, { action: 'auth', idToken: makeIdToken() }).ok).toBe(true);
+    expect(app.context.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+    expect(app.store.get('GOOGLE_JWKS_JSON')).toBe(TEST_JWKS);
+    // The cached keys serve the next sign-in with no more UrlFetch.
+    expect(post(app, { action: 'auth', idToken: makeIdToken() }).ok).toBe(true);
+    expect(app.context.UrlFetchApp.fetch).toHaveBeenCalledTimes(1);
+  });
+
+  it('fails closed for an unknown kid when the JWKS fetch fails', () => {
+    const quota = loadApp({
+      jwks: null,
+      jwksFetch: () => {
+        throw new Error('Service invoked too many times for one day: urlfetch.');
+      },
+    });
+    expect(post(quota, { action: 'auth', idToken: makeIdToken() })).toEqual({
+      ok: false,
+      error: 'unauthorized',
+    });
+    const httpError = loadApp({
+      jwks: null,
+      jwksFetch: () => ({ code: 500, payload: 'error' }),
+    });
+    expect(post(httpError, { action: 'auth', idToken: makeIdToken() })).toEqual({
       ok: false,
       error: 'unauthorized',
     });
@@ -622,7 +737,7 @@ describe('rss', () => {
 
 describe('share links', () => {
   const sha256Hex = (value) => createHash('sha256').update(value, 'utf8').digest('hex');
-  const signIn = (app) => post(app, { action: 'auth', idToken: 'id-token-1' }).sessionToken;
+  const signIn = (app) => post(app, { action: 'auth', idToken: makeIdToken() }).sessionToken;
   const issue = (app) => {
     const sessionToken = signIn(app);
     return post(app, { token: sessionToken, action: 'issue_share_link' });
